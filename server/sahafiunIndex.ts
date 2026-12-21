@@ -1,0 +1,288 @@
+import fs from 'fs';
+import path from 'path';
+
+export interface IndexedSahafiunArticle {
+  title: string;
+  url: string;
+  slug: string;
+  snippet: string;
+  body: string;
+  titleTokens: Set<string>;
+  tokenFreq: Map<string, number>;
+}
+
+export interface LocalSahafiunMatch {
+  title: string;
+  url: string;
+  snippet: string;
+  score: number;
+}
+
+const INDEX_FILENAME = 'llms-full_d64ec618.txt';
+const INDEX_FILE_PATH = path.resolve(process.cwd(), 'public', 'assets', 'aistudio', INDEX_FILENAME);
+
+const STOPWORDS = new Set([
+  'a', 'about', 'above', 'after', 'again', 'against', 'all', 'also', 'am', 'an', 'and', 'any',
+  'are', 'as', 'at', 'be', 'because', 'been', 'before', 'being', 'below', 'between', 'both',
+  'but', 'by', 'can', 'could', 'did', 'do', 'does', 'doing', 'down', 'during', 'each', 'few',
+  'for', 'from', 'further', 'had', 'has', 'have', 'having', 'he', 'her', 'here', 'hers',
+  'herself', 'him', 'himself', 'his', 'how', 'i', 'if', 'in', 'into', 'is', 'it', 'its',
+  'itself', 'just', 'like', 'may', 'me', 'more', 'most', 'my', 'myself', 'new', 'no', 'nor',
+  'not', 'now', 'of', 'off', 'on', 'once', 'only', 'or', 'other', 'our', 'ours', 'ourselves',
+  'out', 'over', 'own', 'per', 's', 'same', 'she', 'should', 'so', 'some', 'such', 't', 'than',
+  'that', 'the', 'their', 'theirs', 'them', 'themselves', 'then', 'there', 'these', 'they',
+  'this', 'those', 'through', 'to', 'too', 'under', 'until', 'up', 'very', 'was', 'we', 'were',
+  'what', 'when', 'where', 'which', 'while', 'who', 'whom', 'why', 'will', 'with', 'would',
+  'you', 'your', 'yours', 'yourself', 'yourselves', 'one', 'two', 'three', 'first', 'second',
+  'across', 'including', 'source', 'file', 'document', 'prepare', 'analyze', 'singapore',
+]);
+
+let cachedArticles: IndexedSahafiunArticle[] | null = null;
+let cachedDocFreq: Map<string, number> | null = null;
+
+function decodeBasicEntities(text: string): string {
+  return (text || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#8217;|&rsquo;/g, "'")
+    .replace(/&#8216;|&lsquo;/g, "'")
+    .replace(/&#8220;|&ldquo;/g, '"')
+    .replace(/&#8221;|&rdquo;/g, '"')
+    .replace(/&#8211;|&ndash;/g, '-')
+    .replace(/&#8212;|&mdash;/g, '; ')
+    .replace(/&nbsp;/g, ' ')
+    .trim();
+}
+
+function tokenize(text: string): string[] {
+  return (text || '')
+    .toLowerCase()
+    .replace(/['’]s\b/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !STOPWORDS.has(w) && !/^\d+$/.test(w));
+}
+
+function cleanArticleMarkdown(rawBody: string): string {
+  return rawBody
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ') // strip markdown images
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1') // unwrap markdown links to readable anchor text
+    .replace(/https?:\/\/[^\s)]+/g, ' ') // drop raw tracking URLs
+    .replace(/Photo Credit:[^\n]*/gi, ' ')
+    .replace(/\(Size limit reached:[\s\S]*$/i, '')
+    .replace(/\n---\s*$/g, '')
+    .replace(/^\s*#{1,6}\s*/gm, '')
+    .replace(/[*_`>#]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildSnippet(cleanedBody: string): string {
+  if (!cleanedBody) return '';
+  return cleanedBody.slice(0, 280).trim();
+}
+
+function normalizeUrl(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl.trim());
+    const p = u.pathname.replace(/\/+$/, '');
+    return `https://sahafiun.com${p}/`;
+  } catch {
+    return rawUrl.trim();
+  }
+}
+
+function loadIndex(): { articles: IndexedSahafiunArticle[]; docFreq: Map<string, number> } {
+  if (cachedArticles && cachedDocFreq) {
+    return { articles: cachedArticles, docFreq: cachedDocFreq };
+  }
+
+  if (!fs.existsSync(INDEX_FILE_PATH)) {
+    cachedArticles = [];
+    cachedDocFreq = new Map();
+    return { articles: cachedArticles, docFreq: cachedDocFreq };
+  }
+
+  const rawText = fs.readFileSync(INDEX_FILE_PATH, 'utf-8');
+  const headerRegex = /^#\s+([^\n]+)\n+URL:\s*(https?:\/\/[^\s]+)/gm;
+  const matches = Array.from(rawText.matchAll(headerRegex));
+
+  const articles: IndexedSahafiunArticle[] = [];
+  const docFreq = new Map<string, number>();
+  const seenUrls = new Set<string>();
+
+  for (let i = 0; i < matches.length; i++) {
+    const current = matches[i];
+    const next = matches[i + 1];
+
+    const title = decodeBasicEntities(current[1] || '');
+    const url = normalizeUrl(current[2] || '');
+    if (!title || !url || seenUrls.has(url)) continue;
+    seenUrls.add(url);
+
+    const bodyStart = (current.index ?? 0) + current[0].length;
+    const bodyEnd = next?.index ?? rawText.length;
+    const rawBody = rawText.slice(bodyStart, bodyEnd);
+    const cleanedBody = cleanArticleMarkdown(rawBody);
+    const slug = url.replace(/^https?:\/\/[^/]+/, '').replace(/\//g, ' ').replace(/-/g, ' ');
+
+    const titleTokens = new Set(tokenize(`${title} ${slug}`));
+    const allTokens = [...tokenize(title), ...tokenize(title), ...tokenize(cleanedBody)];
+    const tokenFreq = new Map<string, number>();
+
+    for (const tok of allTokens) {
+      tokenFreq.set(tok, (tokenFreq.get(tok) || 0) + 1);
+    }
+
+    for (const uniqueTok of tokenFreq.keys()) {
+      docFreq.set(uniqueTok, (docFreq.get(uniqueTok) || 0) + 1);
+    }
+
+    articles.push({
+      title,
+      url,
+      slug,
+      snippet: buildSnippet(cleanedBody),
+      body: cleanedBody.slice(0, 2400),
+      titleTokens,
+      tokenFreq,
+    });
+  }
+
+  cachedArticles = articles;
+  cachedDocFreq = docFreq;
+  return { articles, docFreq };
+}
+
+export function getSahafiunIndexStats(): {
+  loaded: boolean;
+  articleCount: number;
+  fileName: string;
+} {
+  const { articles } = loadIndex();
+  return {
+    loaded: articles.length > 0,
+    articleCount: articles.length,
+    fileName: INDEX_FILENAME,
+  };
+}
+
+/**
+ * Pure TypeScript keyword & topic extractor from uploaded text documents and optional headline.
+ * Uses zero Gemini API tokens.
+ */
+export function extractLocalSearchTerms(sourceTexts: string[], headlineOrTopic: string): string[] {
+  const combinedText = [headlineOrTopic, headlineOrTopic, ...sourceTexts]
+    .filter(Boolean)
+    .join('\n')
+    .slice(0, 24000);
+
+  const tokens = tokenize(combinedText);
+  if (tokens.length === 0) return [];
+
+  const freq = new Map<string, number>();
+  for (const t of tokens) {
+    freq.set(t, (freq.get(t) || 0) + 1);
+  }
+
+  // Weight headline tokens extra strongly
+  for (const ht of tokenize(headlineOrTopic)) {
+    freq.set(ht, (freq.get(ht) || 0) + 6);
+  }
+
+  const ranked = Array.from(freq.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 22)
+    .map(([word]) => word);
+
+  return ranked;
+}
+
+/**
+ * Searches the in-memory llms-full.txt index without making any network or LLM calls.
+ */
+export function searchLocalSahafiunIndex(
+  terms: string[],
+  headlineOrTopic = '',
+  maxResults = 15
+): {
+  matches: LocalSahafiunMatch[];
+  strongMatchCount: number;
+  totalIndexed: number;
+} {
+  const { articles, docFreq } = loadIndex();
+  const N = articles.length;
+  if (N === 0 || terms.length === 0) {
+    return { matches: [], strongMatchCount: 0, totalIndexed: N };
+  }
+
+  const normalizedTerms = Array.from(
+    new Set(
+      [...terms, ...tokenize(headlineOrTopic)]
+        .map((t) => t.toLowerCase().trim())
+        .filter((t) => t.length >= 3 && !STOPWORDS.has(t))
+    )
+  ).slice(0, 26);
+
+  if (normalizedTerms.length === 0) {
+    return { matches: [], strongMatchCount: 0, totalIndexed: N };
+  }
+
+  const headlineLower = headlineOrTopic.toLowerCase().trim();
+  const scored: Array<{ article: IndexedSahafiunArticle; score: number; matchedUnique: number }> = [];
+
+  for (const article of articles) {
+    let score = 0;
+    let matchedUnique = 0;
+
+    for (let idx = 0; idx < normalizedTerms.length; idx++) {
+      const term = normalizedTerms[idx];
+      const tf = article.tokenFreq.get(term) || 0;
+      const inTitle = article.titleTokens.has(term);
+
+      if (tf === 0 && !inTitle) continue;
+      matchedUnique++;
+
+      const df = docFreq.get(term) || 1;
+      const idf = Math.log((N + 1) / (df + 0.5)) + 0.35;
+      // Earlier terms in normalizedTerms represent higher-frequency source keywords
+      const termImportance = idx < 8 ? 1.35 : 1.0;
+
+      if (inTitle) {
+        score += 4.5 * idf * termImportance;
+      }
+      if (tf > 0) {
+        score += Math.log1p(tf) * idf * termImportance;
+      }
+    }
+
+    // Bonus for multi-term co-occurrence or direct phrase presence
+    if (matchedUnique >= 3) {
+      score *= 1 + Math.min(matchedUnique - 2, 6) * 0.14;
+    }
+
+    if (headlineLower.length >= 6 && article.title.toLowerCase().includes(headlineLower)) {
+      score += 14;
+    }
+
+    if (score >= 4.0 && matchedUnique >= 2) {
+      scored.push({ article, score, matchedUnique });
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  const top = scored.slice(0, maxResults);
+  const strongMatchCount = top.filter((s) => s.score >= 8.5 && s.matchedUnique >= 3).length;
+
+  return {
+    matches: top.map((s) => ({
+      title: s.article.title,
+      url: s.article.url,
+      snippet: s.article.snippet,
+      score: Number(s.score.toFixed(2)),
+    })),
+    strongMatchCount,
+    totalIndexed: N,
+  };
+}

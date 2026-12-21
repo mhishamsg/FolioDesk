@@ -1,0 +1,1112 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowDown,
+  ArrowUp,
+  BookOpen,
+  CheckCircle2,
+  FileText,
+  FolderOpen,
+  Loader2,
+  Play,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import type {
+  BlogCategoryId,
+  BlogRuleSet,
+  ExtractionResult,
+  GeneratedBlog,
+  GeneratedReport,
+  ReportStyle,
+  TaskChecklistState,
+  TaskId,
+  UploadedFileMeta,
+} from './types.ts';
+import { ExtractedDataView } from './components/ExtractedDataView.tsx';
+import { ReportView } from './components/ReportView.tsx';
+import { PdfStudioView } from './components/PdfStudioView.tsx';
+import { BlogStudioView } from './components/BlogStudioView.tsx';
+import { RulesModal } from './components/RulesModal.tsx';
+import { createSampleFilesForCategory } from './components/SampleLoader.ts';
+
+type ActiveTab = 'overview' | 'extract' | 'report' | 'pdf' | 'blog';
+
+const TASK_LABELS: Record<TaskId, string> = {
+  extract: 'Extract relevant data',
+  report: 'Generate report from extracted information',
+  merge_data_pdf: 'Merge data and export to PDF format',
+  merge_pdfs: 'Merge PDFs and combine documents into one file',
+  blog: 'Create a blog article from source material',
+};
+
+export default function App() {
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
+  const [files, setFiles] = useState<UploadedFileMeta[]>([]);
+  const [isDragging, setIsDragging] = useState(false);
+
+  // Task Checklist ("Things to do")
+  const [tasks, setTasks] = useState<TaskChecklistState>({
+    extract: true,
+    report: true,
+    merge_data_pdf: true,
+    merge_pdfs: false,
+    blog: true,
+  });
+
+  // Task options
+  const [extractionFocus, setExtractionFocus] = useState('');
+  const [reportStyle, setReportStyle] = useState<ReportStyle>('executive');
+  const [includeCover, setIncludeCover] = useState(true);
+  const [includeDividers, setIncludeDividers] = useState(false);
+
+  // Blog rules & options
+  const [blogRules, setBlogRules] = useState<BlogRuleSet[]>([]);
+  const [blogCategory, setBlogCategory] = useState<BlogCategoryId>('food');
+  const [blogHeadline, setBlogHeadline] = useState('');
+  const [blogNotes, setBlogNotes] = useState('');
+  const [searchSahafiun, setSearchSahafiun] = useState(true);
+  const [checkLiveSite, setCheckLiveSite] = useState(false);
+  const [sahafiunIndexCount, setSahafiunIndexCount] = useState<number | null>(null);
+  const [rulesModalOpen, setRulesModalOpen] = useState(false);
+
+  // Execution & Results state
+  const [isRunningAll, setIsRunningAll] = useState(false);
+  const [runningTask, setRunningTask] = useState<TaskId | null>(null);
+  const [completedTasks, setCompletedTasks] = useState<Partial<Record<TaskId, boolean>>>({});
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+
+  const [extractionResult, setExtractionResult] = useState<ExtractionResult | null>(null);
+  const [report, setReport] = useState<GeneratedReport | null>(null);
+  const [blog, setBlog] = useState<GeneratedBlog | null>(null);
+
+  // PDF outputs (blob URLs)
+  const [mergedDataPdfUrl, setMergedDataPdfUrl] = useState<string | null>(null);
+  const [combinedPdfUrl, setCombinedPdfUrl] = useState<string | null>(null);
+  const [combinedTotalPages, setCombinedTotalPages] = useState<number | null>(null);
+  const [combinedBreakdown, setCombinedBreakdown] = useState<{ name: string; pages: number }[]>([]);
+
+  useEffect(() => {
+    fetch('/api/blog-rules')
+      .then((res) => res.json())
+      .then((data) => {
+        if (Array.isArray(data.rules)) {
+          setBlogRules(data.rules);
+        }
+      })
+      .catch(() => {
+        // Ignore initial rules fetch failure; user sees retry on action
+      });
+
+    fetch('/api/sahafiun/status')
+      .then((res) => res.json())
+      .then((data) => {
+        if (typeof data.articleCount === 'number') {
+          setSahafiunIndexCount(data.articleCount);
+        }
+      })
+      .catch(() => {
+        // Ignore non-critical index stats error
+      });
+  }, []);
+
+  // Cleanup object URLs on unmount
+  useEffect(() => {
+    return () => {
+      if (mergedDataPdfUrl) URL.revokeObjectURL(mergedDataPdfUrl);
+      if (combinedPdfUrl) URL.revokeObjectURL(combinedPdfUrl);
+    };
+  }, [mergedDataPdfUrl, combinedPdfUrl]);
+
+  const handleAddFiles = async (incomingList: FileList | File[]) => {
+    const incoming = Array.from(incomingList);
+    if (incoming.length === 0) return;
+
+    setErrorBanner(null);
+    const formData = new FormData();
+    incoming.forEach((f) => formData.append('files', f));
+
+    try {
+      const res = await fetch('/api/files/inspect', {
+        method: 'POST',
+        body: formData,
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to inspect uploaded files.');
+      }
+
+      const inspectedList = data.files as Array<{
+        name: string;
+        mimeType: string;
+        ext: string;
+        size: number;
+        pageCount?: number;
+        previewText?: string;
+      }>;
+
+      const added: UploadedFileMeta[] = incoming.map((file, idx) => {
+        const meta = inspectedList[idx];
+        return {
+          id: `${file.name}-${file.size}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          file,
+          name: file.name,
+          size: file.size,
+          mimeType: meta?.mimeType || file.type,
+          ext: meta?.ext || file.name.split('.').pop()?.toLowerCase() || 'file',
+          pageCount: meta?.pageCount,
+          previewText: meta?.previewText,
+          pageRange: '',
+        };
+      });
+
+      setFiles((prev) => [...prev, ...added]);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to read uploaded files.');
+    }
+  };
+
+  const handleLoadSample = async () => {
+    const sampleFiles = createSampleFilesForCategory(blogCategory);
+    await handleAddFiles(sampleFiles);
+  };
+
+  const handleRemoveFile = (id: string) => {
+    setFiles((prev) => prev.filter((f) => f.id !== id));
+  };
+
+  const handleMoveFile = (index: number, direction: -1 | 1) => {
+    setFiles((prev) => {
+      const target = index + direction;
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      const [moved] = copy.splice(index, 1);
+      copy.splice(target, 0, moved);
+      return copy;
+    });
+  };
+
+  const handleUpdatePageRange = (id: string, range: string) => {
+    setFiles((prev) => prev.map((f) => (f.id === id ? { ...f, pageRange: range } : f)));
+  };
+
+  const toggleTask = (id: TaskId) => {
+    setTasks((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const runDataExtraction = async (currentFiles: UploadedFileMeta[]): Promise<ExtractionResult> => {
+    setRunningTask('extract');
+    const formData = new FormData();
+    currentFiles.forEach((f) => formData.append('files', f.file));
+    formData.append('extractionFocus', extractionFocus);
+
+    const res = await fetch('/api/tasks/extract', { method: 'POST', body: formData });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Data extraction failed.');
+    setExtractionResult(data.extractionResult);
+    setCompletedTasks((prev) => ({ ...prev, extract: true }));
+    return data.extractionResult as ExtractionResult;
+  };
+
+  const runReportGeneration = async (sourceExtraction: ExtractionResult): Promise<GeneratedReport> => {
+    setRunningTask('report');
+    const res = await fetch('/api/tasks/report', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        extractionResult: sourceExtraction,
+        reportStyle,
+        customInstructions: extractionFocus,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Report generation failed.');
+    setReport(data.report);
+    setCompletedTasks((prev) => ({ ...prev, report: true }));
+    return data.report as GeneratedReport;
+  };
+
+  const runMergedDataPdfExport = async (
+    extData: ExtractionResult | null,
+    repData: GeneratedReport | null
+  ) => {
+    setRunningTask('merge_data_pdf');
+    const res = await fetch('/api/pdf/export-data', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: repData?.title || 'Merged Document Data & Analysis',
+        sourceFiles: files.map((f) => f.name),
+        extractionResult: extData,
+        report: repData,
+      }),
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || 'Failed to export merged data PDF.');
+    }
+    const blob = await res.blob();
+    if (mergedDataPdfUrl) URL.revokeObjectURL(mergedDataPdfUrl);
+    const url = URL.createObjectURL(blob);
+    setMergedDataPdfUrl(url);
+    setCompletedTasks((prev) => ({ ...prev, merge_data_pdf: true }));
+  };
+
+  const runMergePdfs = async () => {
+    setRunningTask('merge_pdfs');
+    const formData = new FormData();
+    files.forEach((f) => formData.append('files', f.file));
+    formData.append('includeCover', String(includeCover));
+    formData.append('includeDividers', String(includeDividers));
+    formData.append('pageRanges', JSON.stringify(files.map((f) => f.pageRange || '')));
+
+    const res = await fetch('/api/pdf/merge', { method: 'POST', body: formData });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || 'Failed to merge PDFs and documents.');
+    }
+    const totalPagesHeader = res.headers.get('X-Total-Pages');
+    const breakdownHeader = res.headers.get('X-File-Breakdown');
+    const blob = await res.blob();
+    if (combinedPdfUrl) URL.revokeObjectURL(combinedPdfUrl);
+    const url = URL.createObjectURL(blob);
+    setCombinedPdfUrl(url);
+    setCombinedTotalPages(totalPagesHeader ? parseInt(totalPagesHeader, 10) : null);
+    if (breakdownHeader) {
+      try {
+        setCombinedBreakdown(JSON.parse(breakdownHeader));
+      } catch {
+        setCombinedBreakdown([]);
+      }
+    }
+    setCompletedTasks((prev) => ({ ...prev, merge_pdfs: true }));
+  };
+
+  const runBlogGeneration = async (currentFiles: UploadedFileMeta[]) => {
+    setRunningTask('blog');
+    const formData = new FormData();
+    currentFiles.forEach((f) => formData.append('files', f.file));
+    formData.append('category', blogCategory);
+    formData.append('headlineOrTopic', blogHeadline);
+    formData.append('extraInstructions', blogNotes);
+    formData.append('searchSahafiun', String(searchSahafiun));
+    formData.append('checkLiveSite', String(checkLiveSite));
+
+    const res = await fetch('/api/tasks/blog', { method: 'POST', body: formData });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Blog generation failed.');
+    setBlog(data.blog);
+    setCompletedTasks((prev) => ({ ...prev, blog: true }));
+  };
+
+  const handleRunSelectedTasks = async () => {
+    if (files.length === 0) {
+      setErrorBanner('Please upload at least one document or load a sample file before running tasks.');
+      return;
+    }
+
+    const selectedCount = Object.values(tasks).filter(Boolean).length;
+    if (selectedCount === 0) {
+      setErrorBanner('Please check at least one task in the "Things to Do" checklist.');
+      return;
+    }
+
+    setErrorBanner(null);
+    setIsRunningAll(true);
+    setCompletedTasks({});
+
+    try {
+      let currentExtraction = extractionResult;
+      let currentReport = report;
+
+      // Run extraction if checked OR if report/merge_data_pdf needs fresh extracted data
+      if (tasks.extract || ((tasks.report || tasks.merge_data_pdf) && !currentExtraction)) {
+        currentExtraction = await runDataExtraction(files);
+      }
+
+      if (tasks.report && currentExtraction) {
+        currentReport = await runReportGeneration(currentExtraction);
+      }
+
+      if (tasks.merge_data_pdf && (currentExtraction || currentReport)) {
+        await runMergedDataPdfExport(currentExtraction, currentReport);
+      }
+
+      if (tasks.merge_pdfs) {
+        await runMergePdfs();
+      }
+
+      if (tasks.blog) {
+        await runBlogGeneration(files);
+      }
+
+      // Focus the most relevant result tab automatically
+      if (tasks.blog && !tasks.extract && !tasks.report && !tasks.merge_pdfs) {
+        setActiveTab('blog');
+      } else if (tasks.merge_pdfs && !tasks.extract && !tasks.blog) {
+        setActiveTab('pdf');
+      } else if (tasks.extract) {
+        setActiveTab('extract');
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'An error occurred while running tasks.');
+    } finally {
+      setRunningTask(null);
+      setIsRunningAll(false);
+    }
+  };
+
+  const selectedTaskCount = Object.values(tasks).filter(Boolean).length;
+  const totalBytes = files.reduce((acc, f) => acc + f.size, 0);
+
+  return (
+    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
+      {/* Top Bar Contract: Zone 1 (1-line brand) — Zone 2 (5 nav links) — Zone 3 (1 primary CTA) */}
+      <header className="sticky top-0 z-30 flex items-center justify-between gap-8 border-b border-slate-200 bg-white px-6 py-3.5">
+        <a
+          href="#top"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('overview');
+          }}
+          className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+        >
+          FolioDesk
+        </a>
+
+        <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
+          {(
+            [
+              { id: 'overview', label: 'Overview' },
+              { id: 'extract', label: 'Extracted Data' },
+              { id: 'report', label: 'Report' },
+              { id: 'pdf', label: 'PDF Studio' },
+              { id: 'blog', label: 'Blog Studio' },
+            ] as const
+          ).map((tab) => {
+            const isActive = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`whitespace-nowrap shrink-0 border-b-2 py-1 text-sm transition-colors ${
+                  isActive
+                    ? 'border-blue-700 text-slate-900 font-semibold'
+                    : 'border-transparent text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
+        </nav>
+
+        <div className="flex items-center shrink-0">
+          <button
+            type="button"
+            onClick={handleRunSelectedTasks}
+            disabled={isRunningAll}
+            className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md bg-blue-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800 disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
+          >
+            {isRunningAll ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Play className="h-3.5 w-3.5" />
+            )}
+            {isRunningAll ? 'Processing...' : 'Run Selected Tasks'}
+          </button>
+        </div>
+      </header>
+
+      {/* Mobile Tab Bar */}
+      <div className="flex md:hidden items-center gap-2 overflow-x-auto border-b border-slate-200 bg-white px-4 py-2">
+        {(
+          [
+            { id: 'overview', label: 'Overview' },
+            { id: 'extract', label: 'Extracted Data' },
+            { id: 'report', label: 'Report' },
+            { id: 'pdf', label: 'PDF Studio' },
+            { id: 'blog', label: 'Blog Studio' },
+          ] as const
+        ).map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setActiveTab(tab.id)}
+            className={`whitespace-nowrap shrink-0 rounded px-2.5 py-1 text-xs font-medium ${
+              activeTab === tab.id ? 'bg-slate-900 text-white' : 'text-slate-600'
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Main Split Workspace */}
+      <div className="flex flex-1 flex-col lg:flex-row">
+        {/* Left Sidebar: Files & Things-to-Do Checklist */}
+        <aside className="w-full shrink-0 border-b border-slate-200 bg-white lg:w-[340px] lg:border-b-0 lg:border-r">
+          <div className="divide-y divide-slate-200">
+            {/* 01. Source Files */}
+            <section className="p-5 space-y-3.5">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-semibold text-slate-900">01. Source Documents &amp; Files</h2>
+                <button
+                  type="button"
+                  onClick={handleLoadSample}
+                  className="text-xs font-medium text-blue-700 hover:text-blue-800 whitespace-nowrap"
+                >
+                  Load sample
+                </button>
+              </div>
+
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDragging(true);
+                }}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setIsDragging(false);
+                  if (e.dataTransfer.files) handleAddFiles(e.dataTransfer.files);
+                }}
+                onClick={() => fileInputRef.current?.click()}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    fileInputRef.current?.click();
+                  }
+                }}
+                className={`cursor-pointer rounded-lg border border-dashed px-4 py-5 text-center transition-colors ${
+                  isDragging
+                    ? 'border-blue-600 bg-blue-50/60'
+                    : 'border-slate-300 bg-slate-50/60 hover:border-slate-400 hover:bg-slate-50'
+                }`}
+              >
+                <Upload className="mx-auto h-5 w-5 text-slate-500" />
+                <p className="mt-2 text-xs font-medium text-slate-800">
+                  Drop files here or click to browse
+                </p>
+                <p className="mt-0.5 text-[11px] text-slate-500">
+                  PDF, DOCX, MD, TXT, CSV, JSON, PNG, JPG
+                </p>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  accept=".pdf,.docx,.txt,.md,.csv,.json,.html,.png,.jpg,.jpeg,.webp"
+                  onChange={(e) => {
+                    if (e.target.files) handleAddFiles(e.target.files);
+                    e.target.value = '';
+                  }}
+                  className="hidden"
+                />
+              </div>
+
+              {files.length > 0 && (
+                <ul className="divide-y divide-slate-100 border-t border-slate-100">
+                  {files.map((item, idx) => (
+                    <li key={item.id} className="flex items-center justify-between gap-2 py-2.5">
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-xs font-medium text-slate-900">{item.name}</p>
+                        <p className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+                          {item.ext.toUpperCase()} · {(item.size / 1024).toFixed(1)} KB
+                          {item.pageCount ? ` · ${item.pageCount} pg` : ''}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleMoveFile(idx, -1)}
+                          disabled={idx === 0}
+                          className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-30"
+                          aria-label={`Move ${item.name} up`}
+                        >
+                          <ArrowUp className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleMoveFile(idx, 1)}
+                          disabled={idx === files.length - 1}
+                          className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-30"
+                          aria-label={`Move ${item.name} down`}
+                        >
+                          <ArrowDown className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveFile(item.id)}
+                          className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-700"
+                          aria-label={`Remove ${item.name}`}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+
+            {/* 02. Checkbox of Things to Do */}
+            <section className="p-5 space-y-4">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">02. Things to Do</h2>
+                <p className="mt-0.5 text-[11px] text-slate-500">
+                  Select one or more tasks to execute on your uploaded files
+                </p>
+              </div>
+
+              <div className="space-y-3">
+                {/* Task 1: Extract Data */}
+                <div className="space-y-2">
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={tasks.extract}
+                      onChange={() => toggleTask('extract')}
+                      className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                    />
+                    <span className="text-xs font-medium text-slate-800">
+                      {TASK_LABELS.extract}
+                    </span>
+                  </label>
+                  {tasks.extract && (
+                    <input
+                      type="text"
+                      value={extractionFocus}
+                      onChange={(e) => setExtractionFocus(e.target.value)}
+                      placeholder="Optional focus (e.g. dates, quotes, metrics)"
+                      className="ml-6 w-[calc(100%-1.5rem)] rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+                    />
+                  )}
+                </div>
+
+                {/* Task 2: Generate Report */}
+                <div className="space-y-2">
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={tasks.report}
+                      onChange={() => toggleTask('report')}
+                      className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                    />
+                    <span className="text-xs font-medium text-slate-800">
+                      {TASK_LABELS.report}
+                    </span>
+                  </label>
+                  {tasks.report && (
+                    <div className="ml-6 flex items-center gap-1 rounded bg-slate-100 p-0.5">
+                      {(
+                        [
+                          { id: 'executive', label: 'Executive' },
+                          { id: 'analytical', label: 'Analytical' },
+                          { id: 'comparison', label: 'Comparison' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setReportStyle(opt.id)}
+                          className={`flex-1 whitespace-nowrap rounded px-2 py-1 text-[11px] font-medium transition-colors ${
+                            reportStyle === opt.id
+                              ? 'bg-white text-slate-900 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Task 3: Merge Data & Export PDF */}
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={tasks.merge_data_pdf}
+                    onChange={() => toggleTask('merge_data_pdf')}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                  />
+                  <span className="text-xs font-medium text-slate-800">
+                    {TASK_LABELS.merge_data_pdf}
+                  </span>
+                </label>
+
+                {/* Task 4: Merge PDFs & Combine Documents */}
+                <div className="space-y-1.5">
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={tasks.merge_pdfs}
+                      onChange={() => toggleTask('merge_pdfs')}
+                      className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                    />
+                    <span className="text-xs font-medium text-slate-800">
+                      {TASK_LABELS.merge_pdfs}
+                    </span>
+                  </label>
+                  {tasks.merge_pdfs && (
+                    <div className="ml-6 space-y-1 pt-0.5">
+                      <label className="flex items-center gap-2 text-[11px] text-slate-600 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={includeCover}
+                          onChange={(e) => setIncludeCover(e.target.checked)}
+                          className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
+                        />
+                        Include cover index page
+                      </label>
+                      <label className="flex items-center gap-2 text-[11px] text-slate-600 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={includeDividers}
+                          onChange={(e) => setIncludeDividers(e.target.checked)}
+                          className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
+                        />
+                        Insert file divider pages
+                      </label>
+                    </div>
+                  )}
+                </div>
+
+                {/* Task 5: Create Blog Article */}
+                <div className="space-y-2.5">
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={tasks.blog}
+                      onChange={() => toggleTask('blog')}
+                      className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                    />
+                    <span className="text-xs font-medium text-slate-800">
+                      {TASK_LABELS.blog}
+                    </span>
+                  </label>
+
+                  {tasks.blog && (
+                    <div className="ml-6 space-y-2.5">
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between">
+                          <label
+                            htmlFor="blog-category-select"
+                            className="text-[11px] font-medium text-slate-600"
+                          >
+                            Blog Rule Category
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => setRulesModalOpen(true)}
+                            className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-700 hover:text-blue-800"
+                          >
+                            <BookOpen className="h-3 w-3" />
+                            View rules
+                          </button>
+                        </div>
+                        <select
+                          id="blog-category-select"
+                          value={blogCategory}
+                          onChange={(e) => setBlogCategory(e.target.value as BlogCategoryId)}
+                          className="w-full rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
+                        >
+                          <option value="food">Food &amp; Dining</option>
+                          <option value="islamic">Islamic Lifestyle, Faith &amp; Community</option>
+                          <option value="lifestyle">Lifestyle, Modern Living &amp; Travel</option>
+                          <option value="tech_seo">Technology &amp; SEO</option>
+                        </select>
+                      </div>
+
+                      <input
+                        type="text"
+                        value={blogHeadline}
+                        onChange={(e) => setBlogHeadline(e.target.value)}
+                        placeholder={
+                          blogCategory === 'tech_seo'
+                            ? 'Target H1 headline / topic (optional)'
+                            : 'Angle or topic focus (optional)'
+                        }
+                        className="w-full rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+                      />
+
+                      <input
+                        type="text"
+                        value={blogNotes}
+                        onChange={(e) => setBlogNotes(e.target.value)}
+                        placeholder="Additional editorial notes (optional)"
+                        className="w-full rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+                      />
+
+                      <div className="space-y-1.5 pt-0.5">
+                        <label className="flex items-start gap-2 text-[11px] text-slate-600 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={searchSahafiun}
+                            onChange={(e) => setSearchSahafiun(e.target.checked)}
+                            className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
+                          />
+                          <span>
+                            Cross-link related Sahafiun.com articles
+                            {sahafiunIndexCount !== null && sahafiunIndexCount > 0
+                              ? ` (${sahafiunIndexCount} indexed via llms-full.txt first)`
+                              : ''}
+                          </span>
+                        </label>
+
+                        {searchSahafiun && (
+                          <label className="ml-5 flex items-start gap-2 text-[11px] text-slate-500 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={checkLiveSite}
+                              onChange={(e) => setCheckLiveSite(e.target.checked)}
+                              className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
+                            />
+                            <span>Always also check live sahafiun.com for newer posts</span>
+                          </label>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="pt-2">
+                <button
+                  type="button"
+                  onClick={handleRunSelectedTasks}
+                  disabled={isRunningAll}
+                  className="flex w-full items-center justify-center gap-2 rounded-md bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-50"
+                >
+                  {isRunningAll ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Play className="h-3.5 w-3.5" />
+                  )}
+                  {isRunningAll
+                    ? `Running: ${runningTask ? TASK_LABELS[runningTask] : 'Tasks'}...`
+                    : `Run ${selectedTaskCount} Selected Task${selectedTaskCount === 1 ? '' : 's'}`}
+                </button>
+              </div>
+            </section>
+          </div>
+        </aside>
+
+        {/* Main Workspace Viewport */}
+        <main className="flex-1 min-w-0 p-6 lg:p-8">
+          <div className="mx-auto max-w-5xl space-y-6">
+            {/* Unboxed Metadata & Live Execution Progress Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 tabular-nums">
+                <span>
+                  {files.length} file{files.length === 1 ? '' : 's'} queued
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>{(totalBytes / 1024).toFixed(1)} KB total</span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  {selectedTaskCount} task{selectedTaskCount === 1 ? '' : 's'} selected
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-4 text-xs">
+                {(Object.keys(tasks) as TaskId[])
+                  .filter((id) => tasks[id])
+                  .map((id) => {
+                    const isActive = runningTask === id;
+                    const isDone = Boolean(completedTasks[id]);
+                    return (
+                      <span
+                        key={id}
+                        className={`inline-flex items-center gap-1.5 ${
+                          isActive
+                            ? 'font-semibold text-blue-700'
+                            : isDone
+                              ? 'font-medium text-emerald-700'
+                              : 'text-slate-500'
+                        }`}
+                      >
+                        {isActive && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                        {isDone && !isActive && <CheckCircle2 className="h-3.5 w-3.5" />}
+                        <span>
+                          {id === 'extract'
+                            ? 'Extract'
+                            : id === 'report'
+                              ? 'Report'
+                              : id === 'merge_data_pdf'
+                                ? 'Data PDF'
+                                : id === 'merge_pdfs'
+                                  ? 'Merge PDFs'
+                                  : 'Blog'}
+                        </span>
+                      </span>
+                    );
+                  })}
+              </div>
+            </div>
+
+            {/* Error Banner */}
+            {errorBanner && (
+              <div
+                role="alert"
+                className="flex items-start justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-900"
+              >
+                <div className="flex items-start gap-2.5">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-700" />
+                  <p className="leading-relaxed">{errorBanner}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setErrorBanner(null)}
+                  className="shrink-0 font-medium text-red-800 hover:underline"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
+            {/* Tab Views */}
+            {activeTab === 'overview' && (
+              <div className="space-y-8">
+                {files.length === 0 ? (
+                  <div className="rounded-lg border border-slate-200 bg-white px-8 py-14 text-center">
+                    <FolderOpen className="mx-auto h-10 w-10 text-slate-400" />
+                    <h1 className="mt-4 text-2xl font-bold text-slate-900 [text-wrap:balance]">
+                      Analyze documents, merge PDFs, and publish category-grounded blogs
+                    </h1>
+                    <p className="mx-auto mt-2 max-w-xl text-sm leading-relaxed text-slate-600">
+                      Upload PDFs, Word documents, Markdown, CSV, or images on the left. Check the
+                      tasks you want to run—from structured data extraction and reporting to PDF
+                      merging and blog generation grounded in your Markdown rule sets.
+                    </p>
+                    <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md bg-blue-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800"
+                      >
+                        <Upload className="h-3.5 w-3.5" />
+                        Upload Documents
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleLoadSample}
+                        className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
+                      >
+                        <FileText className="h-3.5 w-3.5" />
+                        Load Sample Press Release
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRulesModalOpen(true)}
+                        className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
+                      >
+                        <BookOpen className="h-3.5 w-3.5" />
+                        Inspect Blog Rule Files
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-6">
+                    <div className="flex flex-wrap items-center justify-between gap-4">
+                      <div>
+                        <h1 className="text-2xl font-bold text-slate-900">Workspace Overview</h1>
+                        <p className="mt-1 text-xs text-slate-500">
+                          Review your queued source documents and jump to completed outputs
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Queued Files Preview Grid */}
+                    <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                      {files.map((item) => {
+                        const docSummary = extractionResult?.documents.find(
+                          (d) => d.fileName === item.name
+                        );
+                        return (
+                          <div
+                            key={item.id}
+                            className="rounded-lg border border-slate-200 bg-white p-5 space-y-2.5"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <h3 className="truncate text-sm font-semibold text-slate-900">
+                                {item.name}
+                              </h3>
+                              <span className="shrink-0 font-mono text-[11px] text-slate-500 tabular-nums">
+                                {item.ext.toUpperCase()} · {(item.size / 1024).toFixed(1)} KB
+                              </span>
+                            </div>
+
+                            {docSummary ? (
+                              <div className="space-y-2">
+                                <p className="text-xs leading-relaxed text-slate-700">
+                                  {docSummary.summary}
+                                </p>
+                                {docSummary.keyPoints.length > 0 && (
+                                  <ul className="list-disc space-y-1 pl-4 text-xs text-slate-600">
+                                    {docSummary.keyPoints.slice(0, 3).map((kp, i) => (
+                                      <li key={i}>{kp}</li>
+                                    ))}
+                                  </ul>
+                                )}
+                                {docSummary.detectedQuotes.length > 0 && (
+                                  <p className="text-[11px] italic text-slate-600">
+                                    "{docSummary.detectedQuotes[0].quote}" —{' '}
+                                    {docSummary.detectedQuotes[0].speaker}
+                                  </p>
+                                )}
+                              </div>
+                            ) : (
+                              <p className="text-xs leading-relaxed text-slate-600">
+                                {item.previewText ||
+                                  (item.pageCount
+                                    ? `${item.pageCount}-page PDF ready for multimodal extraction and merging.`
+                                    : 'Ready for analysis and processing.')}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Output Quick Links */}
+                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('extract')}
+                        className="rounded-lg border border-slate-200 bg-white p-4 text-left transition-colors hover:border-slate-300"
+                      >
+                        <div className="text-xs font-semibold text-slate-900">Extracted Data</div>
+                        <div className="mt-1 font-mono text-lg font-bold text-slate-900 tabular-nums">
+                          {extractionResult ? extractionResult.items.length : '—'}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-slate-500">
+                          {extractionResult ? 'Structured records ready' : 'Pending extraction'}
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('report')}
+                        className="rounded-lg border border-slate-200 bg-white p-4 text-left transition-colors hover:border-slate-300"
+                      >
+                        <div className="text-xs font-semibold text-slate-900">Report Synthesis</div>
+                        <div className="mt-1 font-mono text-lg font-bold text-slate-900 tabular-nums">
+                          {report ? `${report.sections.length} sec` : '—'}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-slate-500">
+                          {report ? report.reportStyle : 'Pending generation'}
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('pdf')}
+                        className="rounded-lg border border-slate-200 bg-white p-4 text-left transition-colors hover:border-slate-300"
+                      >
+                        <div className="text-xs font-semibold text-slate-900">PDF Studio</div>
+                        <div className="mt-1 font-mono text-lg font-bold text-slate-900 tabular-nums">
+                          {mergedDataPdfUrl || combinedPdfUrl ? 'Ready' : '—'}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-slate-500">
+                          Data export &amp; file merger
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('blog')}
+                        className="rounded-lg border border-slate-200 bg-white p-4 text-left transition-colors hover:border-slate-300"
+                      >
+                        <div className="text-xs font-semibold text-slate-900">Blog Article</div>
+                        <div className="mt-1 font-mono text-lg font-bold text-slate-900 tabular-nums">
+                          {blog ? 'Ready' : '—'}
+                        </div>
+                        <div className="mt-0.5 truncate text-[11px] text-slate-500">
+                          {blog ? blog.categoryLabel : 'Rule-grounded draft'}
+                        </div>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {activeTab === 'extract' && (
+              <ExtractedDataView
+                extractionResult={extractionResult}
+                isExtracting={runningTask === 'extract'}
+                onExportMergedPdf={() =>
+                  runMergedDataPdfExport(extractionResult, report).then(() => setActiveTab('pdf'))
+                }
+                isExportingPdf={runningTask === 'merge_data_pdf'}
+              />
+            )}
+
+            {activeTab === 'report' && (
+              <ReportView
+                report={report}
+                isGenerating={runningTask === 'report'}
+                onExportMergedPdf={() =>
+                  runMergedDataPdfExport(extractionResult, report).then(() => setActiveTab('pdf'))
+                }
+                isExportingPdf={runningTask === 'merge_data_pdf'}
+              />
+            )}
+
+            {activeTab === 'pdf' && (
+              <PdfStudioView
+                files={files}
+                onMoveFile={handleMoveFile}
+                onUpdatePageRange={handleUpdatePageRange}
+                includeCover={includeCover}
+                onToggleCover={setIncludeCover}
+                includeDividers={includeDividers}
+                onToggleDividers={setIncludeDividers}
+                extractionResult={extractionResult}
+                report={report}
+                mergedDataPdfUrl={mergedDataPdfUrl}
+                isExportingDataPdf={runningTask === 'merge_data_pdf'}
+                onGenerateDataPdf={() =>
+                  runMergedDataPdfExport(extractionResult, report).catch((e) =>
+                    setErrorBanner(e instanceof Error ? e.message : 'PDF export error')
+                  )
+                }
+                combinedPdfUrl={combinedPdfUrl}
+                combinedTotalPages={combinedTotalPages}
+                combinedBreakdown={combinedBreakdown}
+                isMergingPdfs={runningTask === 'merge_pdfs'}
+                onMergePdfs={() =>
+                  runMergePdfs().catch((e) =>
+                    setErrorBanner(e instanceof Error ? e.message : 'PDF merge error')
+                  )
+                }
+              />
+            )}
+
+            {activeTab === 'blog' && (
+              <BlogStudioView
+                blog={blog}
+                isGenerating={runningTask === 'blog'}
+                onOpenRules={() => setRulesModalOpen(true)}
+              />
+            )}
+          </div>
+        </main>
+      </div>
+
+      <RulesModal
+        isOpen={rulesModalOpen}
+        onClose={() => setRulesModalOpen(false)}
+        rules={blogRules}
+        activeRuleId={blogCategory}
+        onSelectRule={(id) => setBlogCategory(id)}
+      />
+    </div>
+  );
+}

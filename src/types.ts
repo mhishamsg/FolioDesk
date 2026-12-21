@@ -1,0 +1,112 @@
+export type TaskId =
+  | 'extract'
+  | 'report'
+  | 'merge_data_pdf'
+  | 'merge_pdfs'
+  | 'blog';
+
+export type BlogCategoryId = 'food' | 'islamic' | 'lifestyle' | 'tech_seo';
+
+export type ReportStyle = 'executive' | 'analytical' | 'comparison';
+
+export interface BlogRuleSet {
+  id: BlogCategoryId;
+  label: string;
+  description: string;
+  filename: string;
+  content: string;
+}
+
+export interface UploadedFileMeta {
+  id: string;
+  file: File;
+  name: string;
+  size: number;
+  mimeType: string;
+  ext: string;
+  pageCount?: number;
+  previewText?: string;
+  pageRange?: string;
+}
+
+export interface ExtractedItem {
+  id: string;
+  sourceFile: string;
+  category: string;
+  label: string;
+  value: string;
+  context: string;
+}
+
+export interface DetectedQuote {
+  speaker: string;
+  role?: string;
+  quote: string;
+}
+
+export interface DocumentSummary {
+  fileName: string;
+  fileType: string;
+  summary: string;
+  keyPoints: string[];
+  detectedQuotes: DetectedQuote[];
+}
+
+export interface MergedRecord {
+  field: string;
+  consolidatedValue: string;
+  sources: string[];
+}
+
+export interface ExtractionResult {
+  items: ExtractedItem[];
+  documents: DocumentSummary[];
+  mergedRecords: MergedRecord[];
+}
+
+export interface ReportSection {
+  heading: string;
+  content: string;
+  bullets: string[];
+}
+
+export interface GeneratedReport {
+  title: string;
+  executiveSummary: string;
+  reportStyle: ReportStyle;
+  sections: ReportSection[];
+  keyTakeaways: string[];
+}
+
+export interface SahafiunReference {
+  title: string;
+  url: string;
+  snippet?: string;
+  category?: string;
+  source?: 'local-index' | 'live-site';
+  linkedInArticle: boolean;
+}
+
+export interface GeneratedBlog {
+  category: BlogCategoryId;
+  categoryLabel: string;
+  ruleFile: string;
+  blogTitle?: string;
+  wordpressExcerpt: string;
+  blogBodyHtml: string;
+  socialMediaPost: string;
+  hashtags?: string[];
+  verification?: string;
+  sahafiunSearchPerformed?: boolean;
+  localIndexCount?: number;
+  usedLiveSiteFallback?: boolean;
+  relatedArticles?: SahafiunReference[];
+}
+
+export interface TaskChecklistState {
+  extract: boolean;
+  report: boolean;
+  merge_data_pdf: boolean;
+  merge_pdfs: boolean;
+  blog: boolean;
+}

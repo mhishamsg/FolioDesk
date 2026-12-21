@@ -1,0 +1,6 @@
+{
+  "name": "FolioDesk",
+  "description": "Document analysis, structured data extraction, report synthesis, PDF merging, and rule-grounded blog publishing workbench.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

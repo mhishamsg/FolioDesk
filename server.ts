@@ -1,0 +1,703 @@
+import 'dotenv/config';
+import express, { type Request, type Response } from 'express';
+import multer from 'multer';
+import path from 'path';
+import fs from 'fs';
+import { GoogleGenAI } from '@google/genai';
+import { createServer as createViteServer } from 'vite';
+import { loadAllBlogRules, getBlogRuleById } from './server/rulesLoader.ts';
+import {
+  buildMergedDataPdf,
+  inspectUploadedFile,
+  mergeDocumentsToPdf,
+  type UploadedDocInput,
+} from './server/pdfUtils.ts';
+import { getSahafiunIndexStats } from './server/sahafiunIndex.ts';
+import {
+  searchSahafiunArticles,
+  type SahafiunCandidate,
+  type SahafiunSearchOutcome,
+} from './server/sahafiunSearch.ts';
+import type {
+  BlogCategoryId,
+  ExtractionResult,
+  GeneratedBlog,
+  GeneratedReport,
+  ReportStyle,
+  SahafiunReference,
+} from './src/types.ts';
+
+const PORT = Number(process.env.PORT) || 3000;
+const MODEL_ID = 'gemini-helium';
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+});
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 30 * 1024 * 1024,
+    files: 20,
+  },
+});
+
+type ContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'document'; mime_type: string; data: string }
+  | { type: 'image'; mime_type: string; data: string };
+
+async function buildGeminiInputBlocks(
+  files: UploadedDocInput[],
+  promptText: string
+): Promise<ContentBlock[]> {
+  const blocks: ContentBlock[] = [];
+
+  for (const file of files) {
+    const inspected = await inspectUploadedFile(file);
+    if (inspected.isPdf) {
+      blocks.push({
+        type: 'text',
+        text: `--- SOURCE PDF DOCUMENT: ${file.originalname} ---`,
+      });
+      blocks.push({
+        type: 'document',
+        mime_type: 'application/pdf',
+        data: file.buffer.toString('base64'),
+      });
+    } else if (inspected.isImage) {
+      blocks.push({
+        type: 'text',
+        text: `--- SOURCE IMAGE DOCUMENT: ${file.originalname} ---`,
+      });
+      blocks.push({
+        type: 'image',
+        mime_type: inspected.mimeType,
+        data: file.buffer.toString('base64'),
+      });
+    } else {
+      blocks.push({
+        type: 'text',
+        text: `--- SOURCE FILE: ${file.originalname} (${inspected.ext.toUpperCase()}) ---\n${inspected.extractedText || '[Empty file]'}\n--- END OF ${file.originalname} ---`,
+      });
+    }
+  }
+
+  blocks.push({ type: 'text', text: promptText });
+  return blocks;
+}
+
+function formatGeminiError(err: unknown): { status: number; message: string } {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED') || msg.includes('403')) {
+    return {
+      status: 403,
+      message:
+        'Gemini API key is missing or invalid. Please check your key in the Settings > Secrets panel.',
+    };
+  }
+  if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
+    return {
+      status: 429,
+      message:
+        'Gemini API rate limit or quota reached. Please wait briefly or check your Settings > Secrets panel.',
+    };
+  }
+  if (msg.includes('NOT_FOUND') || msg.includes('404')) {
+    return {
+      status: 404,
+      message: `Requested Gemini model (${MODEL_ID}) was not found.`,
+    };
+  }
+  return { status: 500, message: msg || 'Unexpected server error during processing.' };
+}
+
+function stripEmDashes(text: string): string {
+  return (text || '').replace(/\s*\u2014\s*/g, '; ');
+}
+
+function cleanWordPressHtml(html: string): string {
+  return stripEmDashes(html)
+    .replace(/^```html\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .replace(/<\/?(html|head|body)[^>]*>/gi, '')
+    .trim();
+}
+
+function stripEmojis(text: string): string {
+  return text.replace(/[\p{Emoji_Presentation}\p{Extended_Pictographic}]/gu, '').replace(/\s{2,}/g, ' ').trim();
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '50mb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
+
+  app.get('/api/blog-rules', (_req: Request, res: Response) => {
+    try {
+      const rules = loadAllBlogRules();
+      res.json({ rules });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  app.get('/api/sahafiun/status', (_req: Request, res: Response) => {
+    try {
+      const stats = getSahafiunIndexStats();
+      res.json(stats);
+    } catch (err) {
+      res.status(500).json({
+        loaded: false,
+        articleCount: 0,
+        error: err instanceof Error ? err.message : 'Unable to read Sahafiun index.',
+      });
+    }
+  });
+
+  app.post('/api/files/inspect', upload.array('files', 20), async (req: Request, res: Response) => {
+    try {
+      const files = (req.files as Express.Multer.File[]) || [];
+      const inspected = await Promise.all(
+        files.map((f) =>
+          inspectUploadedFile({
+            originalname: f.originalname,
+            mimetype: f.mimetype,
+            buffer: f.buffer,
+            size: f.size,
+          })
+        )
+      );
+      res.json({ files: inspected });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to inspect files.' });
+    }
+  });
+
+  // 1. Extract Relevant Data across all uploaded files
+  app.post('/api/tasks/extract', upload.array('files', 20), async (req: Request, res: Response) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(403).json({
+          error: 'GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.',
+        });
+        return;
+      }
+
+      const files = (req.files as Express.Multer.File[]) || [];
+      if (files.length === 0) {
+        res.status(400).json({ error: 'Please upload at least one file to extract data.' });
+        return;
+      }
+
+      const extractionFocus = String(req.body.extractionFocus || '').trim();
+      const prompt = [
+        'Analyze all provided documents carefully and extract structured, verifiable data.',
+        extractionFocus
+          ? `Prioritize extracting information related to: ${extractionFocus}`
+          : 'Extract all key facts, dates, figures, metrics, named entities (people, organizations, locations), direct quotes with speaker/role attribution, and core claims.',
+        'For mergedRecords, consolidate overlapping or complementary fields across the uploaded documents, listing every contributing source filename.',
+        'Do not invent any data not present in the uploaded files.',
+      ].join('\n');
+
+      const inputBlocks = await buildGeminiInputBlocks(
+        files.map((f) => ({
+          originalname: f.originalname,
+          mimetype: f.mimetype,
+          buffer: f.buffer,
+          size: f.size,
+        })),
+        prompt
+      );
+
+      const interaction = await ai.interactions.create({
+        model: MODEL_ID,
+        system_instruction:
+          'You are a meticulous document analyst. Extract strictly grounded facts, verbatim quotes, entities, and cross-document merged records in valid JSON.',
+        input: inputBlocks,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              documents: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    fileName: { type: 'string' },
+                    fileType: { type: 'string' },
+                    summary: { type: 'string' },
+                    keyPoints: { type: 'array', items: { type: 'string' } },
+                    detectedQuotes: {
+                      type: 'array',
+                      items: {
+                        type: 'object',
+                        properties: {
+                          speaker: { type: 'string' },
+                          role: { type: 'string' },
+                          quote: { type: 'string' },
+                        },
+                        required: ['speaker', 'quote'],
+                      },
+                    },
+                  },
+                  required: ['fileName', 'fileType', 'summary', 'keyPoints', 'detectedQuotes'],
+                },
+              },
+              items: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    id: { type: 'string' },
+                    sourceFile: { type: 'string' },
+                    category: { type: 'string' },
+                    label: { type: 'string' },
+                    value: { type: 'string' },
+                    context: { type: 'string' },
+                  },
+                  required: ['id', 'sourceFile', 'category', 'label', 'value', 'context'],
+                },
+              },
+              mergedRecords: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    field: { type: 'string' },
+                    consolidatedValue: { type: 'string' },
+                    sources: { type: 'array', items: { type: 'string' } },
+                  },
+                  required: ['field', 'consolidatedValue', 'sources'],
+                },
+              },
+            },
+            required: ['documents', 'items', 'mergedRecords'],
+          },
+        },
+      });
+
+      const rawJson = interaction.output_text?.trim() || '{}';
+      const parsed = JSON.parse(rawJson) as ExtractionResult;
+      res.json({ extractionResult: parsed });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 2. Generate Report from Extracted Data
+  app.post('/api/tasks/report', async (req: Request, res: Response) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(403).json({
+          error: 'GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.',
+        });
+        return;
+      }
+
+      const { extractionResult, reportStyle = 'executive', customInstructions = '' } = req.body as {
+        extractionResult?: ExtractionResult;
+        reportStyle?: ReportStyle;
+        customInstructions?: string;
+      };
+
+      if (!extractionResult || !extractionResult.items) {
+        res.status(400).json({ error: 'Extracted data is required to generate a report.' });
+        return;
+      }
+
+      const styleGuide =
+        reportStyle === 'analytical'
+          ? 'Produce a detailed analytical breakdown with deep thematic sections, patterns, and verifiable evidence.'
+          : reportStyle === 'comparison'
+            ? 'Structure the report as a cross-document comparison highlighting alignments, differences, and consolidated takeaways.'
+            : 'Produce a crisp executive briefing prioritizing high-impact findings, key numbers, and strategic takeaways.';
+
+      const prompt = [
+        `Report Style: ${reportStyle} — ${styleGuide}`,
+        customInstructions ? `Additional Focus: ${customInstructions}` : '',
+        'Strictly base every claim, figure, and quote on the extracted JSON below. Do not invent external facts.',
+        JSON.stringify(extractionResult, null, 2),
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const interaction = await ai.interactions.create({
+        model: MODEL_ID,
+        system_instruction:
+          'You are a senior research analyst. Write clear, grounded, professional reports synthesized strictly from extracted document data.',
+        input: prompt,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              executiveSummary: { type: 'string' },
+              reportStyle: { type: 'string' },
+              sections: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    heading: { type: 'string' },
+                    content: { type: 'string' },
+                    bullets: { type: 'array', items: { type: 'string' } },
+                  },
+                  required: ['heading', 'content', 'bullets'],
+                },
+              },
+              keyTakeaways: { type: 'array', items: { type: 'string' } },
+            },
+            required: ['title', 'executiveSummary', 'reportStyle', 'sections', 'keyTakeaways'],
+          },
+        },
+      });
+
+      const rawJson = interaction.output_text?.trim() || '{}';
+      const parsed = JSON.parse(rawJson) as GeneratedReport;
+      parsed.reportStyle = reportStyle;
+      res.json({ report: parsed });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 3. Merge Data & Export to PDF
+  app.post('/api/pdf/export-data', async (req: Request, res: Response) => {
+    try {
+      const { title, sourceFiles, extractionResult, report } = req.body as {
+        title?: string;
+        sourceFiles?: string[];
+        extractionResult?: ExtractionResult | null;
+        report?: GeneratedReport | null;
+      };
+
+      if (!extractionResult && !report) {
+        res.status(400).json({ error: 'No extracted data or report available to export.' });
+        return;
+      }
+
+      const pdfBytes = await buildMergedDataPdf({
+        title: title || report?.title || 'Merged Document Data & Report',
+        sourceFiles: sourceFiles || [],
+        extractionResult,
+        report,
+      });
+
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', 'attachment; filename="merged-data-report.pdf"');
+      res.send(Buffer.from(pdfBytes));
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to build merged data PDF.',
+      });
+    }
+  });
+
+  // 4. Merge PDFs & Combine Multiple Documents into a Single PDF
+  app.post('/api/pdf/merge', upload.array('files', 20), async (req: Request, res: Response) => {
+    try {
+      const files = (req.files as Express.Multer.File[]) || [];
+      if (files.length === 0) {
+        res.status(400).json({ error: 'Please upload at least one document to merge.' });
+        return;
+      }
+
+      const includeCover = req.body.includeCover === 'true';
+      const includeDividers = req.body.includeDividers === 'true';
+      let pageRanges: string[] = [];
+      if (req.body.pageRanges) {
+        try {
+          pageRanges = JSON.parse(String(req.body.pageRanges));
+        } catch {
+          pageRanges = [];
+        }
+      }
+
+      const result = await mergeDocumentsToPdf(
+        files.map((f) => ({
+          originalname: f.originalname,
+          mimetype: f.mimetype,
+          buffer: f.buffer,
+          size: f.size,
+        })),
+        { includeCover, includeDividers, pageRanges }
+      );
+
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', 'attachment; filename="combined-documents.pdf"');
+      res.setHeader('X-Total-Pages', String(result.totalPages));
+      res.setHeader('X-File-Breakdown', JSON.stringify(result.fileBreakdown));
+      res.send(Buffer.from(result.pdfBytes));
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to merge PDFs and documents.',
+      });
+    }
+  });
+
+  // 5. Create Blog Article using the uploaded category Markdown rules
+  app.post('/api/tasks/blog', upload.array('files', 20), async (req: Request, res: Response) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(403).json({
+          error: 'GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.',
+        });
+        return;
+      }
+
+      const files = (req.files as Express.Multer.File[]) || [];
+      if (files.length === 0) {
+        res.status(400).json({ error: 'Please upload source material to generate a blog article.' });
+        return;
+      }
+
+      const category = (req.body.category || 'food') as BlogCategoryId;
+      const headlineOrTopic = String(req.body.headlineOrTopic || '').trim();
+      const extraInstructions = String(req.body.extraInstructions || '').trim();
+      const searchSahafiun = req.body.searchSahafiun !== 'false';
+      const checkLiveSite = req.body.checkLiveSite === 'true';
+      const ruleSet = getBlogRuleById(category);
+
+      const isTechSeo = category === 'tech_seo';
+
+      const baseBlocks = await buildGeminiInputBlocks(
+        files.map((f) => ({
+          originalname: f.originalname,
+          mimetype: f.mimetype,
+          buffer: f.buffer,
+          size: f.size,
+        })),
+        'Prepare to analyze these source files.'
+      );
+
+      let sahafiunOutcome: SahafiunSearchOutcome = {
+        candidates: [],
+        localIndexCount: 0,
+        localMatchCount: 0,
+        usedLiveSiteFallback: false,
+      };
+      let sahafiunCandidates: SahafiunCandidate[] = [];
+      if (searchSahafiun) {
+        sahafiunOutcome = await searchSahafiunArticles(
+          ai,
+          MODEL_ID,
+          baseBlocks,
+          headlineOrTopic,
+          { checkLiveSite }
+        );
+        sahafiunCandidates = sahafiunOutcome.candidates;
+      }
+
+      const candidateContext =
+        sahafiunCandidates.length > 0
+          ? [
+              'VERIFIED SAHAFIUN.COM ARTICLES (ACROSS ALL CATEGORIES):',
+              ...sahafiunCandidates.map(
+                (c, idx) =>
+                  `${idx + 1}. Title: "${c.title}" | URL: ${c.url}${c.category ? ` | Category: ${c.category}` : ''}${c.snippet ? ` | Summary: ${c.snippet}` : ''}`
+              ),
+              '',
+              'CROSS-LINKING REQUIREMENT:',
+              '- Check the verified sahafiun.com articles above across ALL categories (even if an article belongs to a different category than the current blog post).',
+              '- If one or more articles are genuinely relevant or topically connected to the source material, naturally hyperlink them inside <p> tags in blogBodyHtml using clean anchor tags: <a href="EXACT_URL" target="_blank" rel="noopener noreferrer">descriptive anchor text</a>.',
+              '- NEVER invent, alter, or guess any URL; only use exact URLs from the verified list above.',
+              '- Do not invent extra claims from the linked articles beyond brief natural editorial anchor phrasing (for example, "as previously covered in our look at ...").',
+              '- If none of the articles above are genuinely relevant, do not force any link.',
+              isTechSeo
+                ? ''
+                : '- In the Verification section, explicitly list any hyperlinked sahafiun.com articles included as editorial cross-links.',
+            ]
+              .filter(Boolean)
+              .join('\n')
+          : searchSahafiun
+            ? 'No verified matching articles were retrieved from sahafiun.com for this topic. Do not invent or include any sahafiun.com links.'
+            : '';
+
+      const promptLines = [
+        `Category: ${ruleSet.label}`,
+        headlineOrTopic
+          ? isTechSeo
+            ? `Exact Headline / Topic for <h1>: ${headlineOrTopic}`
+            : `Suggested Angle / Focus: ${headlineOrTopic}`
+          : '',
+        extraInstructions ? `Additional Editor Notes: ${extraInstructions}` : '',
+        'Follow every single rule in your system instruction strictly.',
+        'Do not use any em dash (—) anywhere in the title, excerpt, body, social post, hashtags, or verification.',
+        'Output clean semantic HTML inside blogBodyHtml without <html>, <head>, <body>, or markdown code fences.',
+        candidateContext,
+      ].filter(Boolean);
+
+      const inputBlocks = [...baseBlocks.slice(0, -1), { type: 'text' as const, text: promptLines.join('\n\n') }];
+
+      const systemInstruction = `${ruleSet.content}\n\nCRITICAL JSON OUTPUT REMINDER: Return the required deliverables in the structured JSON schema provided, strictly obeying all formatting, character limit, grounding, quote, and punctuation rules above.`;
+
+      const schema = isTechSeo
+        ? {
+            type: 'object',
+            properties: {
+              wordpressExcerpt: {
+                type: 'string',
+                description: 'Plain text summary around 140-160 characters.',
+              },
+              blogBodyHtml: {
+                type: 'string',
+                description:
+                  'Clean semantic HTML starting with <h1>, followed by <h2> Direct Answer (40-60 words), three topic-specific <h2> sections, and three <h3> + <p> Q&A pairs at the end with NO FAQ heading.',
+              },
+              socialMediaPost: {
+                type: 'string',
+                description: 'Plain text, maximum 160 characters, strictly zero emojis.',
+              },
+              hashtags: {
+                type: 'array',
+                items: { type: 'string' },
+                description: 'Exactly 3 suitable hashtags in plain text.',
+              },
+            },
+            required: ['wordpressExcerpt', 'blogBodyHtml', 'socialMediaPost', 'hashtags'],
+          }
+        : {
+            type: 'object',
+            properties: {
+              blogTitle: {
+                type: 'string',
+                description: 'Engaging blog title in plain text only, zero HTML tags.',
+              },
+              wordpressExcerpt: {
+                type: 'string',
+                description: 'Concise summary around 140-160 characters.',
+              },
+              blogBodyHtml: {
+                type: 'string',
+                description:
+                  'Main post formatted exclusively in clean HTML tags (<h2>, <h3>, <p>, <ul>, <li>, <blockquote>, <strong>) without <html>, <head>, or <body>.',
+              },
+              socialMediaPost: {
+                type: 'string',
+                description: 'One social media post capped at 400 characters.',
+              },
+              verification: {
+                type: 'string',
+                description:
+                  'Verification section listing any info not verbatim/paraphrased from the original source, or explicitly stating all details are strictly sourced.',
+              },
+            },
+            required: [
+              'blogTitle',
+              'wordpressExcerpt',
+              'blogBodyHtml',
+              'socialMediaPost',
+              'verification',
+            ],
+          };
+
+      const interaction = await ai.interactions.create({
+        model: MODEL_ID,
+        system_instruction: systemInstruction,
+        input: inputBlocks,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema,
+        },
+      });
+
+      const rawJson = interaction.output_text?.trim() || '{}';
+      const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+
+      const cleanedBodyHtml = cleanWordPressHtml(String(parsed.blogBodyHtml || ''));
+
+      const relatedArticles: SahafiunReference[] = sahafiunCandidates.map((c) => {
+        const bareUrl = c.url.replace(/\/+$/, '');
+        const isLinked =
+          cleanedBodyHtml.includes(c.url) || cleanedBodyHtml.includes(bareUrl);
+        return {
+          title: c.title,
+          url: c.url,
+          snippet: c.snippet || undefined,
+          category: c.category,
+          source: c.source,
+          linkedInArticle: isLinked,
+        };
+      });
+
+      // Keep linked articles first, followed by up to 6 additional found candidates for editorial review
+      const sortedRelated = [
+        ...relatedArticles.filter((a) => a.linkedInArticle),
+        ...relatedArticles.filter((a) => !a.linkedInArticle).slice(0, 6),
+      ];
+
+      const blog: GeneratedBlog = {
+        category,
+        categoryLabel: ruleSet.label,
+        ruleFile: ruleSet.filename,
+        blogTitle:
+          typeof parsed.blogTitle === 'string'
+            ? stripEmDashes(parsed.blogTitle).replace(/<[^>]+>/g, '').trim()
+            : undefined,
+        wordpressExcerpt: stripEmDashes(String(parsed.wordpressExcerpt || '')).trim(),
+        blogBodyHtml: cleanedBodyHtml,
+        socialMediaPost: isTechSeo
+          ? stripEmojis(stripEmDashes(String(parsed.socialMediaPost || ''))).slice(0, 160)
+          : stripEmDashes(String(parsed.socialMediaPost || '')).slice(0, 400),
+        hashtags: Array.isArray(parsed.hashtags)
+          ? parsed.hashtags.map((h) => stripEmDashes(String(h)).trim()).slice(0, 3)
+          : undefined,
+        verification:
+          typeof parsed.verification === 'string'
+            ? stripEmDashes(parsed.verification).trim()
+            : undefined,
+        sahafiunSearchPerformed: searchSahafiun,
+        localIndexCount: sahafiunOutcome.localIndexCount,
+        usedLiveSiteFallback: sahafiunOutcome.usedLiveSiteFallback,
+        relatedArticles: sortedRelated,
+      };
+
+      res.json({ blog });
+    } catch (err) {
+      const formatted = formatGeminiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('Build output not found.');
+      }
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`FolioDesk server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();
