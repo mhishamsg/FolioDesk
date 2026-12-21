@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import type { QueryDocumentSnapshot } from 'firebase/firestore';
 import {
   AlertCircle,
   ArrowDown,
@@ -7,7 +9,9 @@ import {
   CheckCircle2,
   FileText,
   FolderOpen,
+  History,
   Loader2,
+  LogOut,
   Play,
   Trash2,
   Upload,
@@ -18,19 +22,40 @@ import type {
   ExtractionResult,
   GeneratedBlog,
   GeneratedReport,
+  OutputTaskType,
+  PdfSummaryMeta,
   ReportStyle,
   TaskChecklistState,
   TaskId,
   UploadedFileMeta,
+  UserOutputRecord,
 } from './types.ts';
+import { auth, getAuthHeaders, signInWithGoogle, signOutUser } from './firebase.ts';
+import {
+  deleteUserOutput,
+  ensureUserProfile,
+  fetchUserOutputsPage,
+  getUserRegistrationStatus,
+  saveUserOutput,
+  TERMS_URL,
+} from './services/firestoreOutputs.ts';
 import { ExtractedDataView } from './components/ExtractedDataView.tsx';
 import { ReportView } from './components/ReportView.tsx';
 import { PdfStudioView } from './components/PdfStudioView.tsx';
 import { BlogStudioView } from './components/BlogStudioView.tsx';
 import { RulesModal } from './components/RulesModal.tsx';
+import { SignInScreen } from './components/SignInScreen.tsx';
+import { HistoryView } from './components/HistoryView.tsx';
+import { TermsModal } from './components/TermsModal.tsx';
 import { createSampleFilesForCategory } from './components/SampleLoader.ts';
 
-type ActiveTab = 'overview' | 'extract' | 'report' | 'pdf' | 'blog';
+const TERMS_ACCEPTED_STORAGE_KEY = 'foliodesk_terms_accepted_v1';
+
+type ActiveTab = 'overview' | 'extract' | 'report' | 'pdf' | 'blog' | 'history';
+
+const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB per file
+const MAX_SESSION_FILES = 15;
+const MAX_SESSION_TOTAL_BYTES = 25 * 1024 * 1024; // 25 MB per session
 
 const TASK_LABELS: Record<TaskId, string> = {
   extract: 'Extract relevant data',
@@ -82,13 +107,132 @@ export default function App() {
   const [report, setReport] = useState<GeneratedReport | null>(null);
   const [blog, setBlog] = useState<GeneratedBlog | null>(null);
 
-  // PDF outputs (blob URLs)
+  // Auth & Terms acceptance state
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [pendingTermsUser, setPendingTermsUser] = useState<User | null>(null);
+  const [isSigningIn, setIsSigningIn] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [termsAcceptModalOpen, setTermsAcceptModalOpen] = useState(false);
+  const [termsViewModalOpen, setTermsViewModalOpen] = useState(false);
+  const termsAcceptedSessionRef = useRef(false);
+  const [hasAcceptedLocally, setHasAcceptedLocally] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(TERMS_ACCEPTED_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+
+  // Per-user Firestore history ("My Outputs")
+  const [historyItems, setHistoryItems] = useState<UserOutputRecord[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyHasMore, setHistoryHasMore] = useState(false);
+  const [historyCursors, setHistoryCursors] = useState<Array<QueryDocumentSnapshot | null>>([null]);
+  const [deletingOutputId, setDeletingOutputId] = useState<string | null>(null);
+
+  // PDF outputs (blob URLs — transient in browser memory only)
   const [mergedDataPdfUrl, setMergedDataPdfUrl] = useState<string | null>(null);
   const [combinedPdfUrl, setCombinedPdfUrl] = useState<string | null>(null);
   const [combinedTotalPages, setCombinedTotalPages] = useState<number | null>(null);
   const [combinedBreakdown, setCombinedBreakdown] = useState<{ name: string; pages: number }[]>([]);
 
+  const loadHistoryPage = useCallback(
+    async (uid: string, pageNum: number, cursorList: Array<QueryDocumentSnapshot | null>) => {
+      setHistoryLoading(true);
+      try {
+        const cursor = cursorList[pageNum - 1] ?? null;
+        const page = await fetchUserOutputsPage(uid, cursor);
+        setHistoryItems(page.items);
+        setHistoryHasMore(page.hasMore);
+        setHistoryPage(pageNum);
+        if (page.lastDoc) {
+          const nextCursors = [...cursorList];
+          nextCursors[pageNum] = page.lastDoc;
+          setHistoryCursors(nextCursors);
+        }
+      } catch (err) {
+        setErrorBanner(
+          err instanceof Error ? err.message : 'Unable to load your saved outputs.'
+        );
+      } finally {
+        setHistoryLoading(false);
+      }
+    },
+    []
+  );
+
   useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
+      if (nextUser) {
+        setAuthError(null);
+        try {
+          const status = await getUserRegistrationStatus(nextUser.uid);
+          if (status.registered && status.hasAcceptedTerms) {
+            // Returning registered user — proceed straight into workspace
+            try {
+              localStorage.setItem(TERMS_ACCEPTED_STORAGE_KEY, 'true');
+            } catch {
+              // Ignore storage quota issues
+            }
+            setHasAcceptedLocally(true);
+            await ensureUserProfile(nextUser);
+            setPendingTermsUser(null);
+            setUser(nextUser);
+          } else if (termsAcceptedSessionRef.current) {
+            // First-time user who just scrolled & accepted Terms before sign-in
+            await ensureUserProfile(nextUser);
+            try {
+              localStorage.setItem(TERMS_ACCEPTED_STORAGE_KEY, 'true');
+            } catch {
+              // Ignore storage quota issues
+            }
+            setHasAcceptedLocally(true);
+            setPendingTermsUser(null);
+            setUser(nextUser);
+          } else {
+            // Brand-new account that bypassed local Terms modal (e.g., shared device or "Sign in directly"):
+            // require Terms acceptance BEFORE completing registration in Firestore
+            setUser(null);
+            setPendingTermsUser(nextUser);
+            setTermsAcceptModalOpen(true);
+          }
+        } catch (err) {
+          setAuthError(
+            err instanceof Error ? err.message : 'Unable to verify your user registration.'
+          );
+          setUser(null);
+        }
+        setAuthReady(true);
+      } else {
+        setUser(null);
+        setPendingTermsUser(null);
+        setFiles([]);
+        setExtractionResult(null);
+        setReport(null);
+        setBlog(null);
+        setCompletedTasks({});
+        setHistoryItems([]);
+        setHistoryPage(1);
+        setHistoryHasMore(false);
+        setHistoryCursors([null]);
+        setMergedDataPdfUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return null;
+        });
+        setCombinedPdfUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return null;
+        });
+        setAuthReady(true);
+      }
+    });
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
     fetch('/api/blog-rules')
       .then((res) => res.json())
       .then((data) => {
@@ -110,7 +254,13 @@ export default function App() {
       .catch(() => {
         // Ignore non-critical index stats error
       });
-  }, []);
+  }, [user]);
+
+  useEffect(() => {
+    if (user && activeTab === 'history') {
+      void loadHistoryPage(user.uid, 1, [null]);
+    }
+  }, [user, activeTab, loadHistoryPage]);
 
   // Cleanup object URLs on unmount
   useEffect(() => {
@@ -120,17 +270,118 @@ export default function App() {
     };
   }, [mergedDataPdfUrl, combinedPdfUrl]);
 
+  const triggerGooglePopupSignIn = async () => {
+    setAuthError(null);
+    setIsSigningIn(true);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google Sign-In failed.';
+      setAuthError(
+        msg.includes('popup-closed-by-user')
+          ? 'Sign-in popup was closed before completing.'
+          : msg
+      );
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
+  const handleSignInButtonClick = () => {
+    setAuthError(null);
+    if (!hasAcceptedLocally) {
+      setTermsAcceptModalOpen(true);
+      return;
+    }
+    void triggerGooglePopupSignIn();
+  };
+
+  const handleAcceptTermsAndProceed = async () => {
+    termsAcceptedSessionRef.current = true;
+    try {
+      localStorage.setItem(TERMS_ACCEPTED_STORAGE_KEY, 'true');
+    } catch {
+      // Ignore storage error
+    }
+    setHasAcceptedLocally(true);
+
+    if (pendingTermsUser) {
+      setIsSigningIn(true);
+      try {
+        await ensureUserProfile(pendingTermsUser);
+        setUser(pendingTermsUser);
+        setPendingTermsUser(null);
+        setTermsAcceptModalOpen(false);
+      } catch (err) {
+        setAuthError(
+          err instanceof Error ? err.message : 'Unable to complete account registration.'
+        );
+      } finally {
+        setIsSigningIn(false);
+      }
+      return;
+    }
+
+    setTermsAcceptModalOpen(false);
+    await triggerGooglePopupSignIn();
+  };
+
+  const handleDeclineTerms = async () => {
+    setTermsAcceptModalOpen(false);
+    termsAcceptedSessionRef.current = false;
+    if (pendingTermsUser) {
+      setPendingTermsUser(null);
+      await signOutUser();
+    }
+  };
+
+  const handleSignOut = async () => {
+    setErrorBanner(null);
+    await signOutUser();
+    setActiveTab('overview');
+  };
+
   const handleAddFiles = async (incomingList: FileList | File[]) => {
+    if (!user) {
+      setErrorBanner('Please sign in with Google before uploading files.');
+      return;
+    }
+
     const incoming = Array.from(incomingList);
     if (incoming.length === 0) return;
+
+    if (files.length + incoming.length > MAX_SESSION_FILES) {
+      setErrorBanner(
+        `You can queue up to ${MAX_SESSION_FILES} files per session on the free tier.`
+      );
+      return;
+    }
+
+    for (const file of incoming) {
+      if (file.size > MAX_FILE_SIZE_BYTES) {
+        setErrorBanner(
+          `"${file.name}" exceeds the 10 MB per-file free-tier limit.`
+        );
+        return;
+      }
+    }
+
+    const existingBytes = files.reduce((sum, f) => sum + f.size, 0);
+    const incomingBytes = incoming.reduce((sum, f) => sum + f.size, 0);
+    if (existingBytes + incomingBytes > MAX_SESSION_TOTAL_BYTES) {
+      setErrorBanner('Total queued upload size cannot exceed 25 MB per session.');
+      return;
+    }
 
     setErrorBanner(null);
     const formData = new FormData();
     incoming.forEach((f) => formData.append('files', f));
 
     try {
+      const authHeaders = await getAuthHeaders();
       const res = await fetch('/api/files/inspect', {
         method: 'POST',
+        headers: authHeaders,
         body: formData,
       });
       const data = await res.json();
@@ -198,11 +449,16 @@ export default function App() {
 
   const runDataExtraction = async (currentFiles: UploadedFileMeta[]): Promise<ExtractionResult> => {
     setRunningTask('extract');
+    const authHeaders = await getAuthHeaders();
     const formData = new FormData();
     currentFiles.forEach((f) => formData.append('files', f.file));
     formData.append('extractionFocus', extractionFocus);
 
-    const res = await fetch('/api/tasks/extract', { method: 'POST', body: formData });
+    const res = await fetch('/api/tasks/extract', {
+      method: 'POST',
+      headers: authHeaders,
+      body: formData,
+    });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Data extraction failed.');
     setExtractionResult(data.extractionResult);
@@ -212,9 +468,10 @@ export default function App() {
 
   const runReportGeneration = async (sourceExtraction: ExtractionResult): Promise<GeneratedReport> => {
     setRunningTask('report');
+    const authHeaders = await getAuthHeaders();
     const res = await fetch('/api/tasks/report', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         extractionResult: sourceExtraction,
         reportStyle,
@@ -233,9 +490,10 @@ export default function App() {
     repData: GeneratedReport | null
   ) => {
     setRunningTask('merge_data_pdf');
+    const authHeaders = await getAuthHeaders();
     const res = await fetch('/api/pdf/export-data', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({
         title: repData?.title || 'Merged Document Data & Analysis',
         sourceFiles: files.map((f) => f.name),
@@ -254,15 +512,23 @@ export default function App() {
     setCompletedTasks((prev) => ({ ...prev, merge_data_pdf: true }));
   };
 
-  const runMergePdfs = async () => {
+  const runMergePdfs = async (): Promise<{
+    totalPages?: number;
+    fileBreakdown: { name: string; pages: number }[];
+  }> => {
     setRunningTask('merge_pdfs');
+    const authHeaders = await getAuthHeaders();
     const formData = new FormData();
     files.forEach((f) => formData.append('files', f.file));
     formData.append('includeCover', String(includeCover));
     formData.append('includeDividers', String(includeDividers));
     formData.append('pageRanges', JSON.stringify(files.map((f) => f.pageRange || '')));
 
-    const res = await fetch('/api/pdf/merge', { method: 'POST', body: formData });
+    const res = await fetch('/api/pdf/merge', {
+      method: 'POST',
+      headers: authHeaders,
+      body: formData,
+    });
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
       throw new Error(errData.error || 'Failed to merge PDFs and documents.');
@@ -273,19 +539,24 @@ export default function App() {
     if (combinedPdfUrl) URL.revokeObjectURL(combinedPdfUrl);
     const url = URL.createObjectURL(blob);
     setCombinedPdfUrl(url);
-    setCombinedTotalPages(totalPagesHeader ? parseInt(totalPagesHeader, 10) : null);
+    const parsedTotal = totalPagesHeader ? parseInt(totalPagesHeader, 10) : undefined;
+    setCombinedTotalPages(parsedTotal ?? null);
+    let parsedBreakdown: { name: string; pages: number }[] = [];
     if (breakdownHeader) {
       try {
-        setCombinedBreakdown(JSON.parse(breakdownHeader));
+        parsedBreakdown = JSON.parse(breakdownHeader) as { name: string; pages: number }[];
       } catch {
-        setCombinedBreakdown([]);
+        parsedBreakdown = [];
       }
     }
+    setCombinedBreakdown(parsedBreakdown);
     setCompletedTasks((prev) => ({ ...prev, merge_pdfs: true }));
+    return { totalPages: parsedTotal, fileBreakdown: parsedBreakdown };
   };
 
-  const runBlogGeneration = async (currentFiles: UploadedFileMeta[]) => {
+  const runBlogGeneration = async (currentFiles: UploadedFileMeta[]): Promise<GeneratedBlog> => {
     setRunningTask('blog');
+    const authHeaders = await getAuthHeaders();
     const formData = new FormData();
     currentFiles.forEach((f) => formData.append('files', f.file));
     formData.append('category', blogCategory);
@@ -294,21 +565,31 @@ export default function App() {
     formData.append('searchSahafiun', String(searchSahafiun));
     formData.append('checkLiveSite', String(checkLiveSite));
 
-    const res = await fetch('/api/tasks/blog', { method: 'POST', body: formData });
+    const res = await fetch('/api/tasks/blog', {
+      method: 'POST',
+      headers: authHeaders,
+      body: formData,
+    });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Blog generation failed.');
     setBlog(data.blog);
     setCompletedTasks((prev) => ({ ...prev, blog: true }));
+    return data.blog as GeneratedBlog;
   };
 
   const handleRunSelectedTasks = async () => {
+    if (!user) {
+      setErrorBanner('Please sign in with Google before running tasks.');
+      return;
+    }
+
     if (files.length === 0) {
       setErrorBanner('Please upload at least one document or load a sample file before running tasks.');
       return;
     }
 
-    const selectedCount = Object.values(tasks).filter(Boolean).length;
-    if (selectedCount === 0) {
+    const selectedTasks = (Object.keys(tasks) as TaskId[]).filter((id) => tasks[id]);
+    if (selectedTasks.length === 0) {
       setErrorBanner('Please check at least one task in the "Things to Do" checklist.');
       return;
     }
@@ -320,6 +601,10 @@ export default function App() {
     try {
       let currentExtraction = extractionResult;
       let currentReport = report;
+      let currentBlog = blog;
+      let mergePdfMeta: { totalPages?: number; fileBreakdown: { name: string; pages: number }[] } | null =
+        null;
+      let exportedDataPdf = false;
 
       // Run extraction if checked OR if report/merge_data_pdf needs fresh extracted data
       if (tasks.extract || ((tasks.report || tasks.merge_data_pdf) && !currentExtraction)) {
@@ -332,15 +617,61 @@ export default function App() {
 
       if (tasks.merge_data_pdf && (currentExtraction || currentReport)) {
         await runMergedDataPdfExport(currentExtraction, currentReport);
+        exportedDataPdf = true;
       }
 
       if (tasks.merge_pdfs) {
-        await runMergePdfs();
+        mergePdfMeta = await runMergePdfs();
       }
 
       if (tasks.blog) {
-        await runBlogGeneration(files);
+        currentBlog = await runBlogGeneration(files);
       }
+
+      // Persist compact text/JSON metadata strictly under users/{uid}/outputs/{outputId}
+      const taskType: OutputTaskType =
+        selectedTasks.length === 1 ? selectedTasks[0] : 'multi_task';
+      const title =
+        (tasks.blog && currentBlog?.blogTitle) ||
+        (tasks.report && currentReport?.title) ||
+        (files.length === 1 ? files[0].name : `${files[0].name} + ${files.length - 1} more`);
+      const summaryParts: string[] = [];
+      if (tasks.blog && currentBlog?.wordpressExcerpt) {
+        summaryParts.push(currentBlog.wordpressExcerpt);
+      } else if (tasks.report && currentReport?.executiveSummary) {
+        summaryParts.push(currentReport.executiveSummary);
+      } else if (tasks.extract && currentExtraction?.documents?.[0]?.summary) {
+        summaryParts.push(currentExtraction.documents[0].summary);
+      } else if (mergePdfMeta?.totalPages) {
+        summaryParts.push(`Combined ${files.length} document(s) into a ${mergePdfMeta.totalPages}-page PDF.`);
+      } else if (exportedDataPdf) {
+        summaryParts.push('Exported merged extraction & report summary PDF.');
+      }
+
+      const pdfSummary: PdfSummaryMeta | undefined =
+        exportedDataPdf || mergePdfMeta
+          ? {
+              mergedDataExported: exportedDataPdf,
+              combinedPdfExported: Boolean(mergePdfMeta),
+              totalPages: mergePdfMeta?.totalPages,
+              fileBreakdown: mergePdfMeta?.fileBreakdown,
+            }
+          : undefined;
+
+      await saveUserOutput({
+        userId: user.uid,
+        title,
+        taskType,
+        summary: summaryParts.join(' '),
+        sourceFiles: files.map((f) => f.name),
+        tasksRun: selectedTasks,
+        ruleCategory: tasks.blog ? currentBlog?.categoryLabel || blogCategory : '',
+        ruleFile: tasks.blog ? currentBlog?.ruleFile || '' : '',
+        extractionData: tasks.extract || tasks.report ? currentExtraction : undefined,
+        reportData: tasks.report ? currentReport : undefined,
+        blogData: tasks.blog ? currentBlog : undefined,
+        pdfSummary,
+      });
 
       // Focus the most relevant result tab automatically
       if (tasks.blog && !tasks.extract && !tasks.report && !tasks.merge_pdfs) {
@@ -358,13 +689,74 @@ export default function App() {
     }
   };
 
+  const handleOpenSavedOutput = (record: UserOutputRecord) => {
+    setExtractionResult(record.extractionData || null);
+    setReport(record.reportData || null);
+    setBlog(record.blogData || null);
+    if (record.blogData) {
+      setActiveTab('blog');
+    } else if (record.reportData) {
+      setActiveTab('report');
+    } else if (record.extractionData) {
+      setActiveTab('extract');
+    } else {
+      setActiveTab('overview');
+    }
+  };
+
+  const handleDeleteSavedOutput = async (record: UserOutputRecord) => {
+    if (!user) return;
+    setDeletingOutputId(record.id);
+    setErrorBanner(null);
+    try {
+      await deleteUserOutput(user.uid, record.id);
+      await loadHistoryPage(user.uid, historyPage, historyCursors);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Failed to delete saved output.');
+    } finally {
+      setDeletingOutputId(null);
+    }
+  };
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-slate-50 text-slate-600">
+        <div className="flex items-center gap-2 text-xs font-medium">
+          <Loader2 className="h-4 w-4 animate-spin text-blue-700" />
+          <span>Loading workspace...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <>
+        <SignInScreen
+          onSignIn={handleSignInButtonClick}
+          onDirectSignIn={() => void triggerGooglePopupSignIn()}
+          hasAcceptedLocally={hasAcceptedLocally}
+          isSigningIn={isSigningIn}
+          errorMessage={authError}
+        />
+        <TermsModal
+          isOpen={termsAcceptModalOpen}
+          mode="accept"
+          isProceeding={isSigningIn}
+          onAccept={() => void handleAcceptTermsAndProceed()}
+          onClose={() => void handleDeclineTerms()}
+        />
+      </>
+    );
+  }
+
   const selectedTaskCount = Object.values(tasks).filter(Boolean).length;
   const totalBytes = files.reduce((acc, f) => acc + f.size, 0);
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
-      {/* Top Bar Contract: Zone 1 (1-line brand) — Zone 2 (5 nav links) — Zone 3 (1 primary CTA) */}
-      <header className="sticky top-0 z-30 flex items-center justify-between gap-8 border-b border-slate-200 bg-white px-6 py-3.5">
+      {/* Top Bar Contract: Zone 1 (1-line brand) — Zone 2 (nav links) — Zone 3 (user + CTA) */}
+      <header className="sticky top-0 z-30 flex items-center justify-between gap-6 border-b border-slate-200 bg-white px-6 py-3.5">
         <a
           href="#top"
           onClick={(e) => {
@@ -376,7 +768,7 @@ export default function App() {
           FolioDesk
         </a>
 
-        <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
+        <nav className="hidden md:flex items-center gap-5 text-sm font-medium">
           {(
             [
               { id: 'overview', label: 'Overview' },
@@ -384,6 +776,7 @@ export default function App() {
               { id: 'report', label: 'Report' },
               { id: 'pdf', label: 'PDF Studio' },
               { id: 'blog', label: 'Blog Studio' },
+              { id: 'history', label: 'My Outputs' },
             ] as const
           ).map((tab) => {
             const isActive = activeTab === tab.id;
@@ -404,7 +797,20 @@ export default function App() {
           })}
         </nav>
 
-        <div className="flex items-center shrink-0">
+        <div className="flex items-center gap-3 shrink-0">
+          <div className="hidden xl:flex items-center gap-2 text-xs text-slate-600">
+            <span className="max-w-[160px] truncate">{user.displayName || user.email}</span>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleSignOut}
+            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
+          >
+            <LogOut className="h-3.5 w-3.5" />
+            <span>Sign out</span>
+          </button>
+
           <button
             type="button"
             onClick={handleRunSelectedTasks}
@@ -430,6 +836,7 @@ export default function App() {
             { id: 'report', label: 'Report' },
             { id: 'pdf', label: 'PDF Studio' },
             { id: 'blog', label: 'Blog Studio' },
+            { id: 'history', label: 'My Outputs' },
           ] as const
         ).map((tab) => (
           <button
@@ -494,7 +901,7 @@ export default function App() {
                   Drop files here or click to browse
                 </p>
                 <p className="mt-0.5 text-[11px] text-slate-500">
-                  PDF, DOCX, MD, TXT, CSV, JSON, PNG, JPG
+                  PDF, DOCX, MD, TXT, CSV, JSON, PNG, JPG · Max 10 MB/file
                 </p>
                 <input
                   ref={fileInputRef}
@@ -909,6 +1316,14 @@ export default function App() {
                         <BookOpen className="h-3.5 w-3.5" />
                         Inspect Blog Rule Files
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('history')}
+                        className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
+                      >
+                        <History className="h-3.5 w-3.5" />
+                        My Outputs
+                      </button>
                     </div>
                   </div>
                 ) : (
@@ -1042,7 +1457,9 @@ export default function App() {
                 extractionResult={extractionResult}
                 isExtracting={runningTask === 'extract'}
                 onExportMergedPdf={() =>
-                  runMergedDataPdfExport(extractionResult, report).then(() => setActiveTab('pdf'))
+                  runMergedDataPdfExport(extractionResult, report)
+                    .then(() => setActiveTab('pdf'))
+                    .catch((e) => setErrorBanner(e instanceof Error ? e.message : 'PDF export error'))
                 }
                 isExportingPdf={runningTask === 'merge_data_pdf'}
               />
@@ -1053,7 +1470,9 @@ export default function App() {
                 report={report}
                 isGenerating={runningTask === 'report'}
                 onExportMergedPdf={() =>
-                  runMergedDataPdfExport(extractionResult, report).then(() => setActiveTab('pdf'))
+                  runMergedDataPdfExport(extractionResult, report)
+                    .then(() => setActiveTab('pdf'))
+                    .catch((e) => setErrorBanner(e instanceof Error ? e.message : 'PDF export error'))
                 }
                 isExportingPdf={runningTask === 'merge_data_pdf'}
               />
@@ -1096,9 +1515,56 @@ export default function App() {
                 onOpenRules={() => setRulesModalOpen(true)}
               />
             )}
+
+            {activeTab === 'history' && (
+              <HistoryView
+                items={historyItems}
+                isLoading={historyLoading}
+                pageNumber={historyPage}
+                hasPrev={historyPage > 1}
+                hasMore={historyHasMore}
+                deletingId={deletingOutputId}
+                onRefresh={() => void loadHistoryPage(user.uid, 1, [null])}
+                onPrevPage={() => {
+                  if (historyPage > 1) {
+                    void loadHistoryPage(user.uid, historyPage - 1, historyCursors);
+                  }
+                }}
+                onNextPage={() => {
+                  if (historyHasMore) {
+                    void loadHistoryPage(user.uid, historyPage + 1, historyCursors);
+                  }
+                }}
+                onLoadOutput={handleOpenSavedOutput}
+                onDeleteOutput={(rec) => void handleDeleteSavedOutput(rec)}
+              />
+            )}
           </div>
         </main>
       </div>
+
+      <footer className="border-t border-slate-200 bg-white px-6 py-3.5 text-xs text-slate-500">
+        <div className="mx-auto flex flex-wrap items-center justify-between gap-4">
+          <span>FolioDesk · Authenticated Research &amp; Publishing Workbench</span>
+          <div className="flex items-center gap-4">
+            <a
+              href={TERMS_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-medium text-blue-700 hover:underline"
+            >
+              Terms &amp; Conditions
+            </a>
+            <button
+              type="button"
+              onClick={() => setTermsViewModalOpen(true)}
+              className="text-slate-600 hover:text-slate-900 hover:underline"
+            >
+              Quick view
+            </button>
+          </div>
+        </div>
+      </footer>
 
       <RulesModal
         isOpen={rulesModalOpen}
@@ -1106,6 +1572,12 @@ export default function App() {
         rules={blogRules}
         activeRuleId={blogCategory}
         onSelectRule={(id) => setBlogCategory(id)}
+      />
+
+      <TermsModal
+        isOpen={termsViewModalOpen}
+        mode="view"
+        onClose={() => setTermsViewModalOpen(false)}
       />
     </div>
   );

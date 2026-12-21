@@ -13,6 +13,7 @@ import {
   type UploadedDocInput,
 } from './server/pdfUtils.ts';
 import { getSahafiunIndexStats } from './server/sahafiunIndex.ts';
+import { requireFirebaseAuth } from './server/firebaseAuth.ts';
 import {
   searchSahafiunArticles,
   type SahafiunCandidate,
@@ -35,11 +36,14 @@ const ai = new GoogleGenAI({
   httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
 });
 
+const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB per file (free-tier memory safe)
+const MAX_FILES_PER_RUN = 15;
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 30 * 1024 * 1024,
-    files: 20,
+    fileSize: MAX_FILE_SIZE_BYTES,
+    files: MAX_FILES_PER_RUN,
   },
 });
 
@@ -161,7 +165,77 @@ async function startServer() {
     }
   });
 
-  app.post('/api/files/inspect', upload.array('files', 20), async (req: Request, res: Response) => {
+  const TERMS_CANONICAL_URL = 'https://sahafiun.com/terms-conditions/#part-c-research-tool';
+  let cachedTermsPayload: {
+    fetchedAt: number;
+    url: string;
+    title: string;
+    partCHtml: string;
+    fullHtml: string;
+  } | null = null;
+
+  app.get('/api/legal/terms', async (_req: Request, res: Response) => {
+    const now = Date.now();
+    if (cachedTermsPayload && now - cachedTermsPayload.fetchedAt < 15 * 60 * 1000) {
+      res.json(cachedTermsPayload);
+      return;
+    }
+
+    const absolutizeLinks = (rawHtml: string) =>
+      rawHtml.replace(/href="\/([^"]*)"/gi, 'href="https://sahafiun.com/$1"');
+
+    try {
+      const wpRes = await fetch(
+        'https://sahafiun.com/wp-json/wp/v2/pages?slug=terms-conditions',
+        {
+          signal: AbortSignal.timeout(6000),
+          headers: { Accept: 'application/json', 'User-Agent': 'FolioDesk/1.0' },
+        }
+      );
+
+      if (wpRes.ok) {
+        const pages = (await wpRes.json()) as Array<{
+          title?: { rendered?: string };
+          content?: { rendered?: string };
+        }>;
+        const rendered = pages?.[0]?.content?.rendered || '';
+        if (rendered) {
+          const fullHtml = absolutizeLinks(rendered);
+          const partCMatch = fullHtml.match(/<h[23][^>]*id=["']part-c-research-tool["'][^>]*>/i);
+          const partCHtml =
+            partCMatch && typeof partCMatch.index === 'number'
+              ? fullHtml.slice(partCMatch.index)
+              : fullHtml;
+
+          cachedTermsPayload = {
+            fetchedAt: now,
+            url: TERMS_CANONICAL_URL,
+            title: 'Part C – Research Tool (FolioDesk) Terms & Conditions',
+            partCHtml,
+            fullHtml,
+          };
+          res.json(cachedTermsPayload);
+          return;
+        }
+      }
+    } catch {
+      // Fallback handled below
+    }
+
+    res.json({
+      fetchedAt: now,
+      url: TERMS_CANONICAL_URL,
+      title: 'Part C – Research Tool (FolioDesk) Terms & Conditions',
+      partCHtml: '',
+      fullHtml: '',
+    });
+  });
+
+  app.post(
+    '/api/files/inspect',
+    requireFirebaseAuth,
+    upload.array('files', MAX_FILES_PER_RUN),
+    async (req: Request, res: Response) => {
     try {
       const files = (req.files as Express.Multer.File[]) || [];
       const inspected = await Promise.all(
@@ -181,7 +255,11 @@ async function startServer() {
   });
 
   // 1. Extract Relevant Data across all uploaded files
-  app.post('/api/tasks/extract', upload.array('files', 20), async (req: Request, res: Response) => {
+  app.post(
+    '/api/tasks/extract',
+    requireFirebaseAuth,
+    upload.array('files', MAX_FILES_PER_RUN),
+    async (req: Request, res: Response) => {
     try {
       if (!process.env.GEMINI_API_KEY) {
         res.status(403).json({
@@ -296,7 +374,7 @@ async function startServer() {
   });
 
   // 2. Generate Report from Extracted Data
-  app.post('/api/tasks/report', async (req: Request, res: Response) => {
+  app.post('/api/tasks/report', requireFirebaseAuth, async (req: Request, res: Response) => {
     try {
       if (!process.env.GEMINI_API_KEY) {
         res.status(403).json({
@@ -377,7 +455,7 @@ async function startServer() {
   });
 
   // 3. Merge Data & Export to PDF
-  app.post('/api/pdf/export-data', async (req: Request, res: Response) => {
+  app.post('/api/pdf/export-data', requireFirebaseAuth, async (req: Request, res: Response) => {
     try {
       const { title, sourceFiles, extractionResult, report } = req.body as {
         title?: string;
@@ -409,7 +487,11 @@ async function startServer() {
   });
 
   // 4. Merge PDFs & Combine Multiple Documents into a Single PDF
-  app.post('/api/pdf/merge', upload.array('files', 20), async (req: Request, res: Response) => {
+  app.post(
+    '/api/pdf/merge',
+    requireFirebaseAuth,
+    upload.array('files', MAX_FILES_PER_RUN),
+    async (req: Request, res: Response) => {
     try {
       const files = (req.files as Express.Multer.File[]) || [];
       if (files.length === 0) {
@@ -451,7 +533,11 @@ async function startServer() {
   });
 
   // 5. Create Blog Article using the uploaded category Markdown rules
-  app.post('/api/tasks/blog', upload.array('files', 20), async (req: Request, res: Response) => {
+  app.post(
+    '/api/tasks/blog',
+    requireFirebaseAuth,
+    upload.array('files', MAX_FILES_PER_RUN),
+    async (req: Request, res: Response) => {
     try {
       if (!process.env.GEMINI_API_KEY) {
         res.status(403).json({
@@ -674,6 +760,26 @@ async function startServer() {
       const formatted = formatGeminiError(err);
       res.status(formatted.status).json({ error: formatted.message });
     }
+  });
+
+  app.use((err: unknown, _req: Request, res: Response, next: express.NextFunction) => {
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        res.status(413).json({
+          error: 'Each uploaded file must be 10 MB or smaller to stay within free-tier memory limits.',
+        });
+        return;
+      }
+      if (err.code === 'LIMIT_FILE_COUNT') {
+        res.status(400).json({
+          error: `You can upload up to ${MAX_FILES_PER_RUN} files per session.`,
+        });
+        return;
+      }
+      res.status(400).json({ error: err.message });
+      return;
+    }
+    next(err);
   });
 
   if (process.env.NODE_ENV !== 'production') {

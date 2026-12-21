@@ -110,3 +110,30 @@ export interface TaskChecklistState {
   merge_pdfs: boolean;
   blog: boolean;
 }
+
+export type OutputTaskType = TaskId | 'multi_task';
+
+export interface PdfSummaryMeta {
+  mergedDataExported: boolean;
+  combinedPdfExported: boolean;
+  totalPages?: number;
+  fileBreakdown?: Array<{ name: string; pages: number }>;
+}
+
+export interface UserOutputRecord {
+  id: string;
+  userId: string;
+  title: string;
+  taskType: OutputTaskType;
+  summary: string;
+  sourceFiles: string[];
+  tasksRun: TaskId[];
+  ruleCategory: string;
+  ruleFile: string;
+  extractionData?: ExtractionResult;
+  reportData?: GeneratedReport;
+  blogData?: GeneratedBlog;
+  pdfSummary?: PdfSummaryMeta;
+  createdAtMs: number;
+  updatedAtMs: number;
+}

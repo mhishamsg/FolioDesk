@@ -1,0 +1,185 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable hardened primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Validation blueprint: UserProfile
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'termsAcceptedAt', 'termsUrl', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'termsAcceptedAt', 'termsUrl', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidId(data.uid)
+        && data.displayName is string
+        && data.displayName.size() <= 120
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 512))
+        && data.termsAcceptedAt is timestamp
+        && data.termsUrl is string
+        && data.termsUrl.size() >= 1
+        && data.termsUrl.size() <= 256
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation blueprint: UserOutput
+    function isValidTaskType(taskType) {
+      return taskType in ['extract', 'report', 'merge_data_pdf', 'merge_pdfs', 'blog', 'multi_task'];
+    }
+
+    function isValidUserOutput(data, userId) {
+      return data.keys().hasAll([
+          'userId',
+          'title',
+          'taskType',
+          'summary',
+          'sourceFiles',
+          'tasksRun',
+          'ruleCategory',
+          'ruleFile',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'title',
+          'taskType',
+          'summary',
+          'sourceFiles',
+          'tasksRun',
+          'ruleCategory',
+          'ruleFile',
+          'extractionData',
+          'reportData',
+          'blogData',
+          'pdfSummary',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.userId is string
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidId(data.userId)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 240
+        && data.taskType is string
+        && data.taskType.size() <= 32
+        && isValidTaskType(data.taskType)
+        && data.summary is string
+        && data.summary.size() <= 1000
+        && data.sourceFiles is list
+        && data.sourceFiles.size() >= 1
+        && data.sourceFiles.size() <= 20
+        && data.sourceFiles[0] is string
+        && data.sourceFiles[0].size() <= 260
+        && data.tasksRun is list
+        && data.tasksRun.size() >= 1
+        && data.tasksRun.size() <= 5
+        && data.tasksRun[0] is string
+        && data.tasksRun[0].size() <= 32
+        && data.ruleCategory is string
+        && data.ruleCategory.size() <= 64
+        && data.ruleFile is string
+        && data.ruleFile.size() <= 128
+        && (!('extractionData' in data) || data.extractionData is map)
+        && (!('reportData' in data) || data.reportData is map)
+        && (!('blogData' in data) || data.blogData is map)
+        && (!('pdfSummary' in data) || data.pdfSummary is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Strict per-user profile document (PII isolated to owner only)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isVerifiedOwner(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().termsAcceptedAt == request.time
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (!('termsAcceptedAt' in existing()) || incoming().termsAcceptedAt == existing().termsAcceptedAt)
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'updatedAt']) ||
+          (!('termsAcceptedAt' in existing()) && incoming().termsAcceptedAt == request.time && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'termsAcceptedAt', 'termsUrl', 'updatedAt']))
+        );
+
+      allow delete: if isValidId(userId) && isVerifiedOwner(userId);
+
+      // Strict per-user outputs history subcollection
+      match /outputs/{outputId} {
+        allow get: if isValidId(userId) && isValidId(outputId) && isVerifiedOwner(userId);
+        allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(outputId)
+          && isValidUserOutput(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(outputId)
+          && isValidUserOutput(incoming(), userId)
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'summary',
+            'extractionData',
+            'reportData',
+            'blogData',
+            'pdfSummary',
+            'updatedAt'
+          ]);
+
+        allow delete: if isValidId(userId) && isValidId(outputId) && isVerifiedOwner(userId);
+      }
+    }
+  }
+}
