@@ -26,17 +26,35 @@ type ContentBlock =
   | { type: 'image'; mime_type: string; data: string };
 
 function decodeHtmlEntities(input: string): string {
-  return (input || '')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&#8217;|&rsquo;/g, "'")
-    .replace(/&#8216;|&lsquo;/g, "'")
-    .replace(/&#8220;|&ldquo;/g, '"')
-    .replace(/&#8221;|&rdquo;/g, '"')
-    .replace(/&#8211;|&ndash;/g, '-')
-    .replace(/&#8212;|&mdash;/g, '; ')
-    .replace(/&nbsp;/g, ' ')
+  const entities: Record<string, string> = {
+    '&quot;': '"',
+    '&#8217;': "'",
+    '&rsquo;': "'",
+    '&#8216;': "'",
+    '&lsquo;': "'",
+    '&#8220;': '"',
+    '&ldquo;': '"',
+    '&#8221;': '"',
+    '&rdquo;': '"',
+    '&#8211;': '-',
+    '&ndash;': '-',
+    '&#8212;': '; ',
+    '&mdash;': '; ',
+    '&nbsp;': ' ',
+    '&amp;': '&',
+  };
+  let stripped = input || '';
+  let prev = '';
+  while (stripped !== prev) {
+    prev = stripped;
+    stripped = stripped.replace(/<[^>]*>/g, ' ');
+  }
+  return stripped
+    .replace(/[<>]/g, ' ')
+    .replace(
+      /&quot;|&#8217;|&rsquo;|&#8216;|&lsquo;|&#8220;|&ldquo;|&#8221;|&rdquo;|&#8211;|&ndash;|&#8212;|&mdash;|&nbsp;|&amp;/g,
+      (m) => entities[m] ?? m
+    )
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -67,11 +85,25 @@ function normalizeSahafiunUrl(rawUrl: string): string | null {
 }
 
 async function resolveRedirectUrl(url: string): Promise<string> {
+  let parsed: URL | null = null;
   try {
-    if (url.includes('sahafiun.com') && !url.includes('vertexaisearch.cloud.google.com')) {
-      return url;
-    }
-    const resp = await fetch(url, {
+    parsed = new URL(url);
+  } catch {
+    parsed = null;
+  }
+  const host = parsed?.hostname.toLowerCase() ?? '';
+  const isSahafiun = host === 'sahafiun.com' || host.endsWith('.sahafiun.com');
+  const isVertex =
+    host === 'vertexaisearch.cloud.google.com' ||
+    host.endsWith('.vertexaisearch.cloud.google.com');
+  if (isSahafiun && !isVertex) {
+    return url;
+  }
+  if (!parsed || (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')) {
+    return url;
+  }
+  try {
+    const resp = await fetch(parsed.toString(), {
       method: 'GET',
       redirect: 'follow',
       signal: AbortSignal.timeout(4500),

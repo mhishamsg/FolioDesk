@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
+import rateLimit from 'express-rate-limit';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
@@ -136,7 +137,51 @@ function stripEmojis(text: string): string {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '50mb' }));
+
+  const inspectLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 60,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+  const extractLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+  const reportLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+  const pdfExportLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+  const pdfMergeLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+  const blogLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+  const spaLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 300,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ ok: true });
@@ -233,6 +278,7 @@ async function startServer() {
 
   app.post(
     '/api/files/inspect',
+    inspectLimiter,
     requireFirebaseAuth,
     upload.array('files', MAX_FILES_PER_RUN),
     async (req: Request, res: Response) => {
@@ -257,6 +303,7 @@ async function startServer() {
   // 1. Extract Relevant Data across all uploaded files
   app.post(
     '/api/tasks/extract',
+    extractLimiter,
     requireFirebaseAuth,
     upload.array('files', MAX_FILES_PER_RUN),
     async (req: Request, res: Response) => {
@@ -374,7 +421,7 @@ async function startServer() {
   });
 
   // 2. Generate Report from Extracted Data
-  app.post('/api/tasks/report', requireFirebaseAuth, async (req: Request, res: Response) => {
+  app.post('/api/tasks/report', reportLimiter, requireFirebaseAuth, async (req: Request, res: Response) => {
     try {
       if (!process.env.GEMINI_API_KEY) {
         res.status(403).json({
@@ -455,7 +502,7 @@ async function startServer() {
   });
 
   // 3. Merge Data & Export to PDF
-  app.post('/api/pdf/export-data', requireFirebaseAuth, async (req: Request, res: Response) => {
+  app.post('/api/pdf/export-data', pdfExportLimiter, requireFirebaseAuth, async (req: Request, res: Response) => {
     try {
       const { title, sourceFiles, extractionResult, report } = req.body as {
         title?: string;
@@ -489,6 +536,7 @@ async function startServer() {
   // 4. Merge PDFs & Combine Multiple Documents into a Single PDF
   app.post(
     '/api/pdf/merge',
+    pdfMergeLimiter,
     requireFirebaseAuth,
     upload.array('files', MAX_FILES_PER_RUN),
     async (req: Request, res: Response) => {
@@ -535,6 +583,7 @@ async function startServer() {
   // 5. Create Blog Article using the uploaded category Markdown rules
   app.post(
     '/api/tasks/blog',
+    blogLimiter,
     requireFirebaseAuth,
     upload.array('files', MAX_FILES_PER_RUN),
     async (req: Request, res: Response) => {
@@ -735,7 +784,7 @@ async function startServer() {
         ruleFile: ruleSet.filename,
         blogTitle:
           typeof parsed.blogTitle === 'string'
-            ? stripEmDashes(parsed.blogTitle).replace(/<[^>]+>/g, '').trim()
+            ? stripEmDashes(parsed.blogTitle).replace(/[<>]/g, '').trim()
             : undefined,
         wordpressExcerpt: stripEmDashes(String(parsed.wordpressExcerpt || '')).trim(),
         blogBodyHtml: cleanedBodyHtml,
@@ -790,10 +839,11 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
+    const indexFile = path.join(distDir, 'index.html');
+    const indexExists = fs.existsSync(indexFile);
     app.use(express.static(distDir));
-    app.get('*', (_req: Request, res: Response) => {
-      const indexFile = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexFile)) {
+    app.get('*', spaLimiter, (_req: Request, res: Response) => {
+      if (indexExists) {
         res.sendFile(indexFile);
       } else {
         res.status(404).send('Build output not found.');

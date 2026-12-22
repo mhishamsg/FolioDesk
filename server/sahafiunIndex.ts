@@ -41,16 +41,28 @@ let cachedArticles: IndexedSahafiunArticle[] | null = null;
 let cachedDocFreq: Map<string, number> | null = null;
 
 function decodeBasicEntities(text: string): string {
+  const entities: Record<string, string> = {
+    '&quot;': '"',
+    '&#8217;': "'",
+    '&rsquo;': "'",
+    '&#8216;': "'",
+    '&lsquo;': "'",
+    '&#8220;': '"',
+    '&ldquo;': '"',
+    '&#8221;': '"',
+    '&rdquo;': '"',
+    '&#8211;': '-',
+    '&ndash;': '-',
+    '&#8212;': '; ',
+    '&mdash;': '; ',
+    '&nbsp;': ' ',
+    '&amp;': '&',
+  };
   return (text || '')
-    .replace(/&amp;/g, '&')
-    .replace(/&quot;/g, '"')
-    .replace(/&#8217;|&rsquo;/g, "'")
-    .replace(/&#8216;|&lsquo;/g, "'")
-    .replace(/&#8220;|&ldquo;/g, '"')
-    .replace(/&#8221;|&rdquo;/g, '"')
-    .replace(/&#8211;|&ndash;/g, '-')
-    .replace(/&#8212;|&mdash;/g, '; ')
-    .replace(/&nbsp;/g, ' ')
+    .replace(
+      /&quot;|&#8217;|&rsquo;|&#8216;|&lsquo;|&#8220;|&ldquo;|&#8221;|&rdquo;|&#8211;|&ndash;|&#8212;|&mdash;|&nbsp;|&amp;/g,
+      (m) => entities[m] ?? m
+    )
     .trim();
 }
 
@@ -199,6 +211,8 @@ export function extractLocalSearchTerms(sourceTexts: string[], headlineOrTopic: 
   return ranked;
 }
 
+const MAX_TERMS = 100;
+
 /**
  * Searches the in-memory llms-full.txt index without making any network or LLM calls.
  */
@@ -213,19 +227,25 @@ export function searchLocalSahafiunIndex(
 } {
   const { articles, docFreq } = loadIndex();
   const N = articles.length;
-  if (N === 0 || terms.length === 0) {
+  const safeInputTerms = Array.isArray(terms) ? terms.slice(0, MAX_TERMS) : [];
+  if (N === 0 || safeInputTerms.length === 0) {
     return { matches: [], strongMatchCount: 0, totalIndexed: N };
   }
 
   const normalizedTerms = Array.from(
     new Set(
-      [...terms, ...tokenize(headlineOrTopic)]
+      [...safeInputTerms, ...tokenize(headlineOrTopic)]
+        .filter((t): t is string => typeof t === 'string')
         .map((t) => t.toLowerCase().trim())
         .filter((t) => t.length >= 3 && !STOPWORDS.has(t))
     )
   ).slice(0, 26);
 
-  if (normalizedTerms.length === 0) {
+  const boundedTerms = Array.isArray(normalizedTerms)
+    ? normalizedTerms.slice(0, MAX_TERMS)
+    : [];
+
+  if (boundedTerms.length === 0) {
     return { matches: [], strongMatchCount: 0, totalIndexed: N };
   }
 
@@ -235,9 +255,10 @@ export function searchLocalSahafiunIndex(
   for (const article of articles) {
     let score = 0;
     let matchedUnique = 0;
+    let idx = 0;
 
-    for (let idx = 0; idx < normalizedTerms.length; idx++) {
-      const term = normalizedTerms[idx];
+    for (const term of boundedTerms) {
+      const currentIdx = idx++;
       const tf = article.tokenFreq.get(term) || 0;
       const inTitle = article.titleTokens.has(term);
 
@@ -246,8 +267,8 @@ export function searchLocalSahafiunIndex(
 
       const df = docFreq.get(term) || 1;
       const idf = Math.log((N + 1) / (df + 0.5)) + 0.35;
-      // Earlier terms in normalizedTerms represent higher-frequency source keywords
-      const termImportance = idx < 8 ? 1.35 : 1.0;
+      // Earlier terms in boundedTerms represent higher-frequency source keywords
+      const termImportance = currentIdx < 8 ? 1.35 : 1.0;
 
       if (inTitle) {
         score += 4.5 * idf * termImportance;
