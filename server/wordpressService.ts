@@ -346,6 +346,52 @@ export async function verifyWordPressConnection(params: {
   };
 }
 
+function findFirstH1Span(
+  rawHtml: string
+): { start: number; end: number; openEnd: number; closeStart: number } | null {
+  const lower = rawHtml.toLowerCase();
+  const openStart = lower.indexOf('<h1');
+  if (openStart === -1) return null;
+
+  const openEnd = rawHtml.indexOf('>', openStart + 3);
+  if (openEnd === -1) return null;
+
+  // Guard against malformed attributes like <h1 /attr> being treated as self-closing
+  const closeTagStart = lower.indexOf('</h1>', openEnd + 1);
+  if (closeTagStart === -1) return null;
+
+  return {
+    start: openStart,
+    end: closeTagStart + 5,
+    openEnd,
+    closeStart: closeTagStart,
+  };
+}
+
+function extractFirstH1Text(rawHtml: string): string | null {
+  const span = findFirstH1Span(rawHtml);
+  if (!span) return null;
+
+  const inner = rawHtml.slice(span.openEnd + 1, span.closeStart);
+
+  // Strip HTML tags in a single linear pass (no regex backtracking)
+  let plain = '';
+  let inTag = false;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === '<') {
+      inTag = true;
+      plain += ' ';
+    } else if (ch === '>') {
+      inTag = false;
+    } else if (!inTag) {
+      plain += ch;
+    }
+  }
+
+  return plain.replace(/\s+/g, ' ').trim();
+}
+
 function extractTitleAndBodyForWordPress(blog: GeneratedBlog): {
   title: string;
   contentHtml: string;
@@ -358,19 +404,10 @@ function extractTitleAndBodyForWordPress(blog: GeneratedBlog): {
     };
   }
 
-  const h1Match = rawHtml.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
-  if (h1Match && typeof h1Match.index === 'number') {
-    let extractedTitle = h1Match[1];
-    let prev = '';
-    while (extractedTitle !== prev) {
-      prev = extractedTitle;
-      extractedTitle = extractedTitle.replace(/<[^>]*>/g, ' ');
-    }
-    extractedTitle = extractedTitle.replace(/[<>]/g, '').replace(/\s+/g, ' ').trim();
-
-    const bodyWithoutH1 = `${rawHtml.slice(0, h1Match.index)}${rawHtml.slice(
-      h1Match.index + h1Match[0].length
-    )}`.trim();
+  const h1Span = findFirstH1Span(rawHtml);
+  const extractedTitle = extractFirstH1Text(rawHtml);
+  if (h1Span && extractedTitle !== null) {
+    const bodyWithoutH1 = `${rawHtml.slice(0, h1Span.start)}${rawHtml.slice(h1Span.end)}`.trim();
 
     return {
       title: extractedTitle || `${blog.categoryLabel} Article`,
