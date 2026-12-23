@@ -20,6 +20,14 @@ import {
   type SahafiunCandidate,
   type SahafiunSearchOutcome,
 } from './server/sahafiunSearch.ts';
+import {
+  WordPressError,
+  decryptApplicationPassword,
+  encryptApplicationPassword,
+  pushBlogDraftToWordPress,
+  validateAndNormalizeWpSiteUrl,
+  verifyWordPressConnection,
+} from './server/wordpressService.ts';
 import type {
   BlogCategoryId,
   ExtractionResult,
@@ -179,6 +187,18 @@ async function startServer() {
   const spaLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 300,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+  const wpConnectLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+  const wpPublishLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 30,
     standardHeaders: true,
     legacyHeaders: false,
   });
@@ -808,6 +828,140 @@ async function startServer() {
     } catch (err) {
       const formatted = formatGeminiError(err);
       res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 6. Verify WordPress Application Password & return AES-256-GCM encrypted credential envelope
+  app.post('/api/wordpress/connect', wpConnectLimiter, requireFirebaseAuth, async (req: Request, res: Response) => {
+    try {
+      const uid = req.firebaseUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+
+      const body = req.body as {
+        siteUrl?: string;
+        wpUsername?: string;
+        applicationPassword?: string;
+      };
+      const wpUsername = String(body.wpUsername || '').trim();
+      const applicationPassword = String(body.applicationPassword || '').trim();
+
+      if (!wpUsername || wpUsername.length > 120) {
+        res.status(400).json({ error: 'Please enter a valid WordPress username (max 120 characters).' });
+        return;
+      }
+      if (!applicationPassword || applicationPassword.length > 256) {
+        res.status(400).json({ error: 'Please enter a valid WordPress Application Password.' });
+        return;
+      }
+
+      const { siteUrl, siteHost } = await validateAndNormalizeWpSiteUrl(String(body.siteUrl || ''));
+      const verified = await verifyWordPressConnection({
+        siteUrl,
+        wpUsername,
+        applicationPassword,
+      });
+      const envelope = encryptApplicationPassword({
+        userId: uid,
+        siteUrl,
+        siteHost,
+        wpUsername,
+        applicationPassword,
+      });
+
+      res.json({
+        verified: true,
+        wpDisplayName: verified.wpDisplayName,
+        wpUserId: verified.wpUserId,
+        envelope,
+      });
+    } catch (err) {
+      if (err instanceof WordPressError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to verify WordPress connection.',
+      });
+    }
+  });
+
+  // 7. Decrypt user's WordPress credential envelope and push blog article as a Draft post
+  app.post('/api/wordpress/publish-draft', wpPublishLimiter, requireFirebaseAuth, async (req: Request, res: Response) => {
+    try {
+      const uid = req.firebaseUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+
+      const body = req.body as {
+        integration?: {
+          siteUrl?: string;
+          siteHost?: string;
+          wpUsername?: string;
+          encryptedPassword?: string;
+          iv?: string;
+          authTag?: string;
+          keyVersion?: string;
+        };
+        blog?: GeneratedBlog;
+      };
+
+      const integ = body.integration;
+      const blog = body.blog;
+      if (
+        !integ ||
+        !integ.siteUrl ||
+        !integ.siteHost ||
+        !integ.wpUsername ||
+        !integ.encryptedPassword ||
+        !integ.iv ||
+        !integ.authTag ||
+        !integ.keyVersion
+      ) {
+        res.status(400).json({ error: 'Missing encrypted WordPress connection details.' });
+        return;
+      }
+
+      if (!blog || !blog.blogBodyHtml) {
+        res.status(400).json({ error: 'Blog content is required to create a WordPress draft.' });
+        return;
+      }
+
+      const { siteUrl, siteHost } = await validateAndNormalizeWpSiteUrl(integ.siteUrl);
+      if (siteHost !== String(integ.siteHost).toLowerCase()) {
+        res.status(400).json({ error: 'WordPress integration host mismatch.' });
+        return;
+      }
+
+      const applicationPassword = decryptApplicationPassword({
+        userId: uid,
+        siteHost,
+        encryptedPassword: String(integ.encryptedPassword),
+        iv: String(integ.iv),
+        authTag: String(integ.authTag),
+        keyVersion: String(integ.keyVersion),
+      });
+
+      const wordpressSync = await pushBlogDraftToWordPress({
+        siteUrl,
+        wpUsername: String(integ.wpUsername).trim(),
+        applicationPassword,
+        blog,
+      });
+
+      res.json({ wordpressSync });
+    } catch (err) {
+      if (err instanceof WordPressError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to push draft to WordPress.',
+      });
     }
   });
 

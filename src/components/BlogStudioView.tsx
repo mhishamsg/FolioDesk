@@ -1,15 +1,48 @@
 import { useMemo, useState } from 'react';
 import DOMPurify from 'dompurify';
-import { BookOpen, Check, Code2, Copy, Download, ExternalLink, Eye, Link2, PenLine } from 'lucide-react';
-import type { GeneratedBlog } from '../types.ts';
+import {
+  AlertTriangle,
+  BookOpen,
+  Check,
+  CheckCircle2,
+  Code2,
+  Copy,
+  Download,
+  ExternalLink,
+  Eye,
+  Globe,
+  Link2,
+  Loader2,
+  PenLine,
+  Send,
+} from 'lucide-react';
+import type {
+  GeneratedBlog,
+  WordPressIntegrationRecord,
+  WordPressSyncMeta,
+} from '../types.ts';
 
 interface BlogStudioViewProps {
   blog: GeneratedBlog | null;
   isGenerating: boolean;
+  wpIntegration: WordPressIntegrationRecord | null;
+  wpSync: WordPressSyncMeta | null;
+  isPushingWp: boolean;
   onOpenRules: () => void;
+  onOpenWpSettings: () => void;
+  onPushToWordPress: () => void;
 }
 
-export function BlogStudioView({ blog, isGenerating, onOpenRules }: BlogStudioViewProps) {
+export function BlogStudioView({
+  blog,
+  isGenerating,
+  wpIntegration,
+  wpSync,
+  isPushingWp,
+  onOpenRules,
+  onOpenWpSettings,
+  onPushToWordPress,
+}: BlogStudioViewProps) {
   const [viewMode, setViewMode] = useState<'preview' | 'html'>('preview');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -149,13 +182,90 @@ export function BlogStudioView({ blog, isGenerating, onOpenRules }: BlogStudioVi
           <button
             type="button"
             onClick={downloadHtmlPackage}
-            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md bg-blue-700 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-800"
+            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
           >
             <Download className="h-3.5 w-3.5" />
             Export HTML
           </button>
+
+          {wpIntegration ? (
+            <button
+              type="button"
+              onClick={onPushToWordPress}
+              disabled={isPushingWp}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800 disabled:opacity-50"
+            >
+              {isPushingWp ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Send className="h-3.5 w-3.5" />
+              )}
+              {isPushingWp
+                ? 'Pushing Draft...'
+                : wpSync || blog.wordpressSync
+                  ? 'Push New WP Draft'
+                  : 'Push Draft to WordPress'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenWpSettings}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
+            >
+              <Globe className="h-3.5 w-3.5 text-blue-700" />
+              Connect WordPress
+            </button>
+          )}
         </div>
       </div>
+
+      {/* WordPress Draft Sync Status */}
+      {(wpSync || blog.wordpressSync) && (() => {
+        const activeSync = wpSync || blog.wordpressSync!;
+        return (
+          <div
+            className={`flex flex-wrap items-start justify-between gap-3 rounded-lg border px-4 py-3 text-xs ${
+              activeSync.warning
+                ? 'border-amber-200 bg-amber-50/70 text-amber-950'
+                : 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
+            }`}
+          >
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex flex-wrap items-center gap-2 font-medium">
+                {activeSync.warning ? (
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" />
+                ) : (
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" />
+                )}
+                <span>
+                  WordPress Draft <span className="font-mono tabular-nums">#{activeSync.postId}</span> created on{' '}
+                  <span className="font-mono">{activeSync.siteUrl.replace(/^https?:\/\//, '')}</span>
+                </span>
+                <span className="text-slate-600 font-normal">
+                  · Category: Uncategorized
+                  {typeof activeSync.tagCount === 'number' && activeSync.tagCount > 0
+                    ? ` · ${activeSync.tagCount} tag${activeSync.tagCount === 1 ? '' : 's'} attached`
+                    : ''}
+                  {activeSync.metaApplied ? ' · Social meta saved' : ''}
+                </span>
+              </div>
+              {activeSync.warning && (
+                <p className="text-[11px] leading-relaxed text-amber-900">{activeSync.warning}</p>
+              )}
+            </div>
+
+            <a
+              href={/^https?:\/\//i.test(activeSync.editUrl) ? activeSync.editUrl : '#'}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50"
+            >
+              <span>Open in WP Editor</span>
+              <ExternalLink className="h-3 w-3" />
+            </a>
+          </div>
+        );
+      })()}
 
       {/* Blog Title (for Food / Islamic / Lifestyle) */}
       {blog.blogTitle && (

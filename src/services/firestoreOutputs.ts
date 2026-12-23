@@ -27,6 +27,8 @@ import type {
   PdfSummaryMeta,
   TaskId,
   UserOutputRecord,
+  WordPressIntegrationRecord,
+  WordPressSyncMeta,
 } from '../types.ts';
 
 export const OUTPUTS_PAGE_SIZE = 20;
@@ -170,6 +172,21 @@ function compactBlog(blog: GeneratedBlog): GeneratedBlog {
       source: r.source,
       linkedInArticle: Boolean(r.linkedInArticle),
     })),
+    wordpressSync: blog.wordpressSync ? compactWordPressSync(blog.wordpressSync) : undefined,
+  });
+}
+
+function compactWordPressSync(sync: WordPressSyncMeta): WordPressSyncMeta {
+  return stripUndefinedDeep({
+    postId: Number(sync.postId) || 0,
+    editUrl: truncateText(sync.editUrl, 500),
+    previewUrl: sync.previewUrl ? truncateText(sync.previewUrl, 500) : undefined,
+    siteUrl: truncateText(sync.siteUrl, 256),
+    status: 'draft',
+    tagCount: typeof sync.tagCount === 'number' ? sync.tagCount : undefined,
+    metaApplied: Boolean(sync.metaApplied),
+    warning: sync.warning ? truncateText(sync.warning, 500) : undefined,
+    syncedAtMs: Number(sync.syncedAtMs) || Date.now(),
   });
 }
 
@@ -282,6 +299,7 @@ export interface SaveOutputInput {
   reportData?: GeneratedReport | null;
   blogData?: GeneratedBlog | null;
   pdfSummary?: PdfSummaryMeta | null;
+  wordpressSync?: WordPressSyncMeta | null;
 }
 
 export async function saveUserOutput(input: SaveOutputInput): Promise<string> {
@@ -318,12 +336,31 @@ export async function saveUserOutput(input: SaveOutputInput): Promise<string> {
   if (input.pdfSummary) {
     docPayload.pdfSummary = compactPdfSummary(input.pdfSummary);
   }
+  if (input.wordpressSync) {
+    docPayload.wordpressSync = compactWordPressSync(input.wordpressSync);
+  }
 
   try {
     await setDoc(doc(db, 'users', input.userId, 'outputs', outputId), docPayload);
     return outputId;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateOutputWordPressSync(
+  userId: string,
+  outputId: string,
+  sync: WordPressSyncMeta
+): Promise<void> {
+  const path = `users/${userId}/outputs/${outputId}`;
+  try {
+    await updateDoc(doc(db, 'users', userId, 'outputs', outputId), {
+      wordpressSync: compactWordPressSync(sync),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -346,6 +383,7 @@ function mapDocToOutputRecord(snap: QueryDocumentSnapshot): UserOutputRecord {
     reportData: d.reportData as GeneratedReport | undefined,
     blogData: d.blogData as GeneratedBlog | undefined,
     pdfSummary: d.pdfSummary as PdfSummaryMeta | undefined,
+    wordpressSync: d.wordpressSync as WordPressSyncMeta | undefined,
     createdAtMs: createdTs,
     updatedAtMs: updatedTs,
   };
@@ -415,6 +453,121 @@ export async function deleteUserOutput(userId: string, outputId: string): Promis
   const path = `users/${userId}/outputs/${outputId}`;
   try {
     await deleteDoc(doc(db, 'users', userId, 'outputs', outputId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function getWordPressIntegration(
+  userId: string
+): Promise<WordPressIntegrationRecord | null> {
+  const path = `users/${userId}/integrations/wordpress`;
+  try {
+    const snap = await getDoc(doc(db, 'users', userId, 'integrations', 'wordpress'));
+    if (!snap.exists()) return null;
+    const d = snap.data() || {};
+    return {
+      userId: String(d.userId || userId),
+      siteUrl: String(d.siteUrl || ''),
+      siteHost: String(d.siteHost || ''),
+      wpUsername: String(d.wpUsername || ''),
+      encryptedPassword: String(d.encryptedPassword || ''),
+      iv: String(d.iv || ''),
+      authTag: String(d.authTag || ''),
+      keyVersion: String(d.keyVersion || ''),
+      autoPushDraft: Boolean(d.autoPushDraft),
+      createdAtMs: d.createdAt instanceof Timestamp ? d.createdAt.toMillis() : undefined,
+      updatedAtMs: d.updatedAt instanceof Timestamp ? d.updatedAt.toMillis() : undefined,
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function saveWordPressIntegration(params: {
+  userId: string;
+  siteUrl: string;
+  siteHost: string;
+  wpUsername: string;
+  encryptedPassword: string;
+  iv: string;
+  authTag: string;
+  keyVersion: string;
+  autoPushDraft: boolean;
+}): Promise<WordPressIntegrationRecord> {
+  const path = `users/${params.userId}/integrations/wordpress`;
+  const ref = doc(db, 'users', params.userId, 'integrations', 'wordpress');
+
+  let existingSnap: DocumentSnapshot;
+  try {
+    existingSnap = await getDoc(ref);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+
+  const baseFields = {
+    siteUrl: truncateText(params.siteUrl, 256),
+    siteHost: truncateText(params.siteHost, 253),
+    wpUsername: truncateText(params.wpUsername, 120),
+    encryptedPassword: truncateText(params.encryptedPassword, 2048),
+    iv: truncateText(params.iv, 64),
+    authTag: truncateText(params.authTag, 64),
+    keyVersion: truncateText(params.keyVersion, 32),
+    autoPushDraft: Boolean(params.autoPushDraft),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (!existingSnap.exists()) {
+    try {
+      await setDoc(ref, {
+        userId: params.userId,
+        ...baseFields,
+        createdAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  } else {
+    try {
+      await updateDoc(ref, baseFields);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
+  }
+
+  return {
+    userId: params.userId,
+    siteUrl: baseFields.siteUrl,
+    siteHost: baseFields.siteHost,
+    wpUsername: baseFields.wpUsername,
+    encryptedPassword: baseFields.encryptedPassword,
+    iv: baseFields.iv,
+    authTag: baseFields.authTag,
+    keyVersion: baseFields.keyVersion,
+    autoPushDraft: baseFields.autoPushDraft,
+    updatedAtMs: Date.now(),
+  };
+}
+
+export async function updateWordPressAutoPush(
+  userId: string,
+  autoPushDraft: boolean
+): Promise<void> {
+  const path = `users/${userId}/integrations/wordpress`;
+  try {
+    await updateDoc(doc(db, 'users', userId, 'integrations', 'wordpress'), {
+      autoPushDraft: Boolean(autoPushDraft),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteWordPressIntegration(userId: string): Promise<void> {
+  const path = `users/${userId}/integrations/wordpress`;
+  try {
+    await deleteDoc(doc(db, 'users', userId, 'integrations', 'wordpress'));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

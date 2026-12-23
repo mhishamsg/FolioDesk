@@ -119,6 +119,9 @@ export function HistoryView({
                       {record.pdfSummary?.totalPages
                         ? ` · ${record.pdfSummary.totalPages} PDF pages`
                         : ''}
+                      {record.wordpressSync?.postId
+                        ? ` · WP Draft #${record.wordpressSync.postId}`
+                        : ''}
                     </p>
                   </div>
 

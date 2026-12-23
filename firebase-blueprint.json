@@ -114,6 +114,10 @@
           "type": "object",
           "description": "Optional compact PDF export/merge metadata (no raw PDF binary)."
         },
+        "wordpressSync": {
+          "type": "object",
+          "description": "Optional compact WordPress draft sync metadata (postId, editUrl, siteUrl, status, syncedAtMs, metaApplied, warning)."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -137,6 +141,90 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "WordPressIntegration": {
+      "title": "WordPressIntegration",
+      "description": "Encrypted per-user self-hosted WordPress connection settings (HTTPS site URL, username, and AES-256-GCM encrypted Application Password).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "siteUrl": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 256,
+          "pattern": "^https://.+",
+          "description": "Normalized HTTPS base URL of the user's self-hosted WordPress site."
+        },
+        "siteHost": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "description": "Hostname of the connected WordPress site."
+        },
+        "wpUsername": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "WordPress username associated with the Application Password."
+        },
+        "encryptedPassword": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 2048,
+          "description": "Base64 AES-256-GCM ciphertext of the WordPress Application Password."
+        },
+        "iv": {
+          "type": "string",
+          "minLength": 12,
+          "maxLength": 64,
+          "description": "Base64 initialization vector for AES-256-GCM."
+        },
+        "authTag": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 64,
+          "description": "Base64 GCM authentication tag."
+        },
+        "keyVersion": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "description": "Encryption key mode identifier (e.g., v1-env or v1-session)."
+        },
+        "autoPushDraft": {
+          "type": "boolean",
+          "description": "Whether generated blogs automatically push as WordPress Draft posts."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "userId",
+        "siteUrl",
+        "siteHost",
+        "wpUsername",
+        "encryptedPassword",
+        "iv",
+        "authTag",
+        "keyVersion",
+        "autoPushDraft",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -147,6 +235,10 @@
     "/users/{userId}/outputs/{outputId}": {
       "schema": { "$ref": "#/entities/UserOutput" },
       "description": "Per-user saved document analysis outputs, reports, blog drafts, and PDF merge metadata."
+    },
+    "/users/{userId}/integrations/{integrationId}": {
+      "schema": { "$ref": "#/entities/WordPressIntegration" },
+      "description": "Encrypted per-user WordPress integration configuration strictly isolated to its owner."
     }
   }
 }

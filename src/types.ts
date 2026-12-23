@@ -87,6 +87,32 @@ export interface SahafiunReference {
   linkedInArticle: boolean;
 }
 
+export interface WordPressSyncMeta {
+  postId: number;
+  editUrl: string;
+  previewUrl?: string;
+  siteUrl: string;
+  status: 'draft';
+  tagCount?: number;
+  metaApplied: boolean;
+  warning?: string;
+  syncedAtMs: number;
+}
+
+export interface WordPressIntegrationRecord {
+  userId: string;
+  siteUrl: string;
+  siteHost: string;
+  wpUsername: string;
+  encryptedPassword: string;
+  iv: string;
+  authTag: string;
+  keyVersion: string;
+  autoPushDraft: boolean;
+  createdAtMs?: number;
+  updatedAtMs?: number;
+}
+
 export interface GeneratedBlog {
   category: BlogCategoryId;
   categoryLabel: string;
@@ -101,6 +127,7 @@ export interface GeneratedBlog {
   localIndexCount?: number;
   usedLiveSiteFallback?: boolean;
   relatedArticles?: SahafiunReference[];
+  wordpressSync?: WordPressSyncMeta;
 }
 
 export interface TaskChecklistState {
@@ -134,6 +161,7 @@ export interface UserOutputRecord {
   reportData?: GeneratedReport;
   blogData?: GeneratedBlog;
   pdfSummary?: PdfSummaryMeta;
+  wordpressSync?: WordPressSyncMeta;
   createdAtMs: number;
   updatedAtMs: number;
 }

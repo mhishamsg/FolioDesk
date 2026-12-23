@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   FileText,
   FolderOpen,
+  Globe,
   History,
   Loader2,
   LogOut,
@@ -29,6 +30,8 @@ import type {
   TaskId,
   UploadedFileMeta,
   UserOutputRecord,
+  WordPressIntegrationRecord,
+  WordPressSyncMeta,
 } from './types.ts';
 import { auth, getAuthHeaders, signInWithGoogle, signOutUser } from './firebase.ts';
 import {
@@ -36,8 +39,10 @@ import {
   ensureUserProfile,
   fetchUserOutputsPage,
   getUserRegistrationStatus,
+  getWordPressIntegration,
   saveUserOutput,
   TERMS_URL,
+  updateOutputWordPressSync,
 } from './services/firestoreOutputs.ts';
 import { ExtractedDataView } from './components/ExtractedDataView.tsx';
 import { ReportView } from './components/ReportView.tsx';
@@ -47,6 +52,7 @@ import { RulesModal } from './components/RulesModal.tsx';
 import { SignInScreen } from './components/SignInScreen.tsx';
 import { HistoryView } from './components/HistoryView.tsx';
 import { TermsModal } from './components/TermsModal.tsx';
+import { WordPressModal } from './components/WordPressModal.tsx';
 import { createSampleFilesForCategory } from './components/SampleLoader.ts';
 
 const TERMS_ACCEPTED_STORAGE_KEY = 'foliodesk_terms_accepted_v1';
@@ -124,13 +130,19 @@ export default function App() {
     }
   });
 
-  // Per-user Firestore history ("My Outputs")
+  // Per-user Firestore history ("My Outputs") & WordPress integration
   const [historyItems, setHistoryItems] = useState<UserOutputRecord[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyPage, setHistoryPage] = useState(1);
   const [historyHasMore, setHistoryHasMore] = useState(false);
   const [historyCursors, setHistoryCursors] = useState<Array<QueryDocumentSnapshot | null>>([null]);
   const [deletingOutputId, setDeletingOutputId] = useState<string | null>(null);
+  const [activeOutputId, setActiveOutputId] = useState<string | null>(null);
+
+  const [wpIntegration, setWpIntegration] = useState<WordPressIntegrationRecord | null>(null);
+  const [wpModalOpen, setWpModalOpen] = useState(false);
+  const [wpSync, setWpSync] = useState<WordPressSyncMeta | null>(null);
+  const [isPushingWp, setIsPushingWp] = useState(false);
 
   // PDF outputs (blob URLs — transient in browser memory only)
   const [mergedDataPdfUrl, setMergedDataPdfUrl] = useState<string | null>(null);
@@ -217,6 +229,9 @@ export default function App() {
         setHistoryPage(1);
         setHistoryHasMore(false);
         setHistoryCursors([null]);
+        setActiveOutputId(null);
+        setWpIntegration(null);
+        setWpSync(null);
         setMergedDataPdfUrl((prev) => {
           if (prev) URL.revokeObjectURL(prev);
           return null;
@@ -253,6 +268,14 @@ export default function App() {
       })
       .catch(() => {
         // Ignore non-critical index stats error
+      });
+
+    getWordPressIntegration(user.uid)
+      .then((integration) => {
+        setWpIntegration(integration);
+      })
+      .catch(() => {
+        // Handled cleanly if user opens WordPress Settings
       });
   }, [user]);
 
@@ -554,8 +577,45 @@ export default function App() {
     return { totalPages: parsedTotal, fileBreakdown: parsedBreakdown };
   };
 
+  const pushDraftToWordPress = async (
+    integration: WordPressIntegrationRecord,
+    targetBlog: GeneratedBlog
+  ): Promise<WordPressSyncMeta> => {
+    setIsPushingWp(true);
+    try {
+      const authHeaders = await getAuthHeaders();
+      const res = await fetch('/api/wordpress/publish-draft', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify({
+          integration: {
+            siteUrl: integration.siteUrl,
+            siteHost: integration.siteHost,
+            wpUsername: integration.wpUsername,
+            encryptedPassword: integration.encryptedPassword,
+            iv: integration.iv,
+            authTag: integration.authTag,
+            keyVersion: integration.keyVersion,
+          },
+          blog: targetBlog,
+        }),
+      });
+      const data = (await res.json()) as { wordpressSync?: WordPressSyncMeta; error?: string };
+      if (!res.ok || !data.wordpressSync) {
+        throw new Error(data.error || 'Failed to push draft to WordPress.');
+      }
+      return data.wordpressSync;
+    } finally {
+      setIsPushingWp(false);
+    }
+  };
+
   const runBlogGeneration = async (currentFiles: UploadedFileMeta[]): Promise<GeneratedBlog> => {
     setRunningTask('blog');
+    setWpSync(null);
     const authHeaders = await getAuthHeaders();
     const formData = new FormData();
     currentFiles.forEach((f) => formData.append('files', f.file));
@@ -624,8 +684,23 @@ export default function App() {
         mergePdfMeta = await runMergePdfs();
       }
 
+      let latestWpSync: WordPressSyncMeta | undefined;
       if (tasks.blog) {
         currentBlog = await runBlogGeneration(files);
+        if (currentBlog && wpIntegration && wpIntegration.autoPushDraft) {
+          try {
+            latestWpSync = await pushDraftToWordPress(wpIntegration, currentBlog);
+            currentBlog = { ...currentBlog, wordpressSync: latestWpSync };
+            setBlog(currentBlog);
+            setWpSync(latestWpSync);
+          } catch (wpErr) {
+            setErrorBanner(
+              `Blog article generated and saved to My Outputs, but automatic WordPress Draft push failed: ${
+                wpErr instanceof Error ? wpErr.message : 'Unknown error'
+              }`
+            );
+          }
+        }
       }
 
       // Persist compact text/JSON metadata strictly under users/{uid}/outputs/{outputId}
@@ -658,7 +733,7 @@ export default function App() {
             }
           : undefined;
 
-      await saveUserOutput({
+      const savedOutputId = await saveUserOutput({
         userId: user.uid,
         title,
         taskType,
@@ -671,7 +746,9 @@ export default function App() {
         reportData: tasks.report ? currentReport : undefined,
         blogData: tasks.blog ? currentBlog : undefined,
         pdfSummary,
+        wordpressSync: latestWpSync,
       });
+      setActiveOutputId(savedOutputId);
 
       // Focus the most relevant result tab automatically
       if (tasks.blog && !tasks.extract && !tasks.report && !tasks.merge_pdfs) {
@@ -689,10 +766,33 @@ export default function App() {
     }
   };
 
+  const handleManualPushWordPress = async () => {
+    if (!user || !blog) return;
+    if (!wpIntegration) {
+      setWpModalOpen(true);
+      return;
+    }
+    setErrorBanner(null);
+    try {
+      const sync = await pushDraftToWordPress(wpIntegration, blog);
+      setWpSync(sync);
+      setBlog((prev) => (prev ? { ...prev, wordpressSync: sync } : prev));
+      if (activeOutputId) {
+        await updateOutputWordPressSync(user.uid, activeOutputId, sync);
+      }
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Unable to push draft to WordPress.'
+      );
+    }
+  };
+
   const handleOpenSavedOutput = (record: UserOutputRecord) => {
     setExtractionResult(record.extractionData || null);
     setReport(record.reportData || null);
     setBlog(record.blogData || null);
+    setActiveOutputId(record.id);
+    setWpSync(record.wordpressSync || record.blogData?.wordpressSync || null);
     if (record.blogData) {
       setActiveTab('blog');
     } else if (record.reportData) {
@@ -801,6 +901,15 @@ export default function App() {
           <div className="hidden xl:flex items-center gap-2 text-xs text-slate-600">
             <span className="max-w-[160px] truncate">{user.displayName || user.email}</span>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setWpModalOpen(true)}
+            className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
+          >
+            <Globe className={`h-3.5 w-3.5 ${wpIntegration ? 'text-emerald-700' : 'text-slate-500'}`} />
+            <span>{wpIntegration ? 'WordPress Connected' : 'WordPress'}</span>
+          </button>
 
           <button
             type="button"
@@ -1178,6 +1287,23 @@ export default function App() {
                           </label>
                         )}
                       </div>
+
+                      <div className="flex items-center justify-between gap-2 border-t border-slate-100 pt-2 text-[11px]">
+                        <span className="truncate text-slate-600">
+                          {wpIntegration
+                            ? wpIntegration.autoPushDraft
+                              ? `WP auto-draft: ${wpIntegration.siteHost}`
+                              : `WP manual: ${wpIntegration.siteHost}`
+                            : 'Optional: push drafts to WordPress'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setWpModalOpen(true)}
+                          className="shrink-0 font-medium text-blue-700 hover:underline"
+                        >
+                          {wpIntegration ? 'Configure' : 'Connect'}
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -1512,7 +1638,12 @@ export default function App() {
               <BlogStudioView
                 blog={blog}
                 isGenerating={runningTask === 'blog'}
+                wpIntegration={wpIntegration}
+                wpSync={wpSync}
+                isPushingWp={isPushingWp}
                 onOpenRules={() => setRulesModalOpen(true)}
+                onOpenWpSettings={() => setWpModalOpen(true)}
+                onPushToWordPress={() => void handleManualPushWordPress()}
               />
             )}
 
@@ -1578,6 +1709,14 @@ export default function App() {
         isOpen={termsViewModalOpen}
         mode="view"
         onClose={() => setTermsViewModalOpen(false)}
+      />
+
+      <WordPressModal
+        isOpen={wpModalOpen}
+        userId={user.uid}
+        integration={wpIntegration}
+        onClose={() => setWpModalOpen(false)}
+        onSaved={(record) => setWpIntegration(record)}
       />
     </div>
   );
