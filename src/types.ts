@@ -88,6 +88,91 @@ export interface SahafiunReference {
   linkedInArticle: boolean;
 }
 
+export type PublishingPlatform =
+  | 'wordpress'
+  | 'ghost'
+  | 'webflow'
+  | 'shopify'
+  | 'beehiiv'
+  | 'hashnode';
+
+export type PublishPostStatus = 'draft' | 'published';
+
+export type SimulatedErrorMode = 'none' | '401' | '422' | '429';
+
+export interface PublishingFieldSlugs {
+  nameField?: string;
+  slugField?: string;
+  bodyField?: string;
+  excerptField?: string;
+  imageField?: string;
+}
+
+export interface PublishingPlatformConfig extends PublishingFieldSlugs {
+  collectionId?: string;
+  blogId?: string;
+  publicationId?: string;
+}
+
+export interface PublishPayload {
+  title: string;
+  htmlContent: string;
+  markdownContent: string;
+  excerpt: string;
+  slug: string;
+  tags: string[];
+  featuredImageUrl?: string;
+  status: PublishPostStatus;
+}
+
+export interface ApiRequestInspection {
+  platform: PublishingPlatform;
+  dryRun: boolean;
+  simulatedError?: SimulatedErrorMode;
+  method: string;
+  endpoint: string;
+  headers: Record<string, string>;
+  payload: unknown;
+  responseStatus: number;
+  responseBody: unknown;
+  durationMs: number;
+  timestampMs: number;
+}
+
+export interface PublishSyncMeta {
+  platform: PublishingPlatform;
+  postId: string;
+  externalUrl: string;
+  editUrl?: string;
+  siteUrl: string;
+  status: PublishPostStatus;
+  dryRun: boolean;
+  tagCount?: number;
+  metaApplied?: boolean;
+  warning?: string;
+  syncedAtMs: number;
+}
+
+export interface PublishingIntegrationRecord {
+  userId: string;
+  platform: PublishingPlatform;
+  siteUrl: string;
+  siteHost: string;
+  accountLabel: string;
+  wpUsername?: string;
+  encryptedSecret: string;
+  encryptedPassword?: string;
+  iv: string;
+  authTag: string;
+  keyVersion: string;
+  autoPushDraft: boolean;
+  defaultStatus: PublishPostStatus;
+  dryRun: boolean;
+  config?: PublishingPlatformConfig;
+  createdAtMs?: number;
+  updatedAtMs?: number;
+}
+
 export interface WordPressSyncMeta {
   postId: number;
   editUrl: string;
@@ -131,6 +216,7 @@ export interface GeneratedBlog {
   checkedLiveSites?: string[];
   relatedArticles?: SahafiunReference[];
   wordpressSync?: WordPressSyncMeta;
+  publishSync?: PublishSyncMeta;
 }
 
 export interface TaskChecklistState {
@@ -165,6 +251,7 @@ export interface UserOutputRecord {
   blogData?: GeneratedBlog;
   pdfSummary?: PdfSummaryMeta;
   wordpressSync?: WordPressSyncMeta;
+  publishSync?: PublishSyncMeta;
   createdAtMs: number;
   updatedAtMs: number;
 }

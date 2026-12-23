@@ -24,6 +24,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isAllowedPlatform(id) {
+      return id in ['wordpress', 'ghost', 'webflow', 'shopify', 'beehiiv', 'hashnode'];
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -86,6 +90,7 @@ service cloud.firestore {
           'blogData',
           'pdfSummary',
           'wordpressSync',
+          'publishSync',
           'createdAt',
           'updatedAt'
         ])
@@ -120,18 +125,40 @@ service cloud.firestore {
         && (!('blogData' in data) || data.blogData is map)
         && (!('pdfSummary' in data) || data.pdfSummary is map)
         && (!('wordpressSync' in data) || data.wordpressSync is map)
+        && (!('publishSync' in data) || data.publishSync is map)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
-    // Validation blueprint: WordPressIntegration
-    function isValidWordPressIntegration(data, userId) {
-      return data.keys().hasAll([
+    function isValidPublishingConfig(cfg) {
+      return cfg is map
+        && cfg.keys().hasOnly([
+          'collectionId',
+          'blogId',
+          'publicationId',
+          'nameField',
+          'slugField',
+          'bodyField',
+          'excerptField',
+          'imageField'
+        ])
+        && (!('collectionId' in cfg) || (cfg.collectionId is string && cfg.collectionId.size() <= 160))
+        && (!('blogId' in cfg) || (cfg.blogId is string && cfg.blogId.size() <= 160))
+        && (!('publicationId' in cfg) || (cfg.publicationId is string && cfg.publicationId.size() <= 160))
+        && (!('nameField' in cfg) || (cfg.nameField is string && cfg.nameField.size() <= 80))
+        && (!('slugField' in cfg) || (cfg.slugField is string && cfg.slugField.size() <= 80))
+        && (!('bodyField' in cfg) || (cfg.bodyField is string && cfg.bodyField.size() <= 80))
+        && (!('excerptField' in cfg) || (cfg.excerptField is string && cfg.excerptField.size() <= 80))
+        && (!('imageField' in cfg) || (cfg.imageField is string && cfg.imageField.size() <= 80));
+    }
+
+    // Validation blueprint: PublishingIntegration (supports legacy WordPress fields + multi-platform fields)
+    function isValidPublishingIntegration(data, userId, integrationId) {
+      return isAllowedPlatform(integrationId)
+        && data.keys().hasAll([
           'userId',
           'siteUrl',
           'siteHost',
-          'wpUsername',
-          'encryptedPassword',
           'iv',
           'authTag',
           'keyVersion',
@@ -141,14 +168,20 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'userId',
+          'platform',
           'siteUrl',
           'siteHost',
+          'accountLabel',
           'wpUsername',
+          'encryptedSecret',
           'encryptedPassword',
           'iv',
           'authTag',
           'keyVersion',
           'autoPushDraft',
+          'defaultStatus',
+          'dryRun',
+          'config',
           'createdAt',
           'updatedAt'
         ])
@@ -156,6 +189,7 @@ service cloud.firestore {
         && data.userId == userId
         && data.userId == request.auth.uid
         && isValidId(data.userId)
+        && (!('platform' in data) || (data.platform is string && data.platform == integrationId))
         && data.siteUrl is string
         && data.siteUrl.size() >= 8
         && data.siteUrl.size() <= 256
@@ -163,12 +197,12 @@ service cloud.firestore {
         && data.siteHost is string
         && data.siteHost.size() >= 1
         && data.siteHost.size() <= 253
-        && data.wpUsername is string
-        && data.wpUsername.size() >= 1
-        && data.wpUsername.size() <= 120
-        && data.encryptedPassword is string
-        && data.encryptedPassword.size() >= 16
-        && data.encryptedPassword.size() <= 2048
+        && (('encryptedSecret' in data && data.encryptedSecret is string && data.encryptedSecret.size() >= 16 && data.encryptedSecret.size() <= 2048)
+          || ('encryptedPassword' in data && data.encryptedPassword is string && data.encryptedPassword.size() >= 16 && data.encryptedPassword.size() <= 2048))
+        && (!('encryptedSecret' in data) || (data.encryptedSecret is string && data.encryptedSecret.size() >= 16 && data.encryptedSecret.size() <= 2048))
+        && (!('encryptedPassword' in data) || (data.encryptedPassword is string && data.encryptedPassword.size() >= 16 && data.encryptedPassword.size() <= 2048))
+        && (!('accountLabel' in data) || (data.accountLabel is string && data.accountLabel.size() >= 1 && data.accountLabel.size() <= 160))
+        && (!('wpUsername' in data) || (data.wpUsername is string && data.wpUsername.size() >= 1 && data.wpUsername.size() <= 120))
         && data.iv is string
         && data.iv.size() >= 12
         && data.iv.size() <= 64
@@ -179,6 +213,9 @@ service cloud.firestore {
         && data.keyVersion.size() >= 1
         && data.keyVersion.size() <= 32
         && data.autoPushDraft is bool
+        && (!('defaultStatus' in data) || data.defaultStatus in ['draft', 'published'])
+        && (!('dryRun' in data) || data.dryRun is bool)
+        && (!('config' in data) || isValidPublishingConfig(data.config))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -237,45 +274,52 @@ service cloud.firestore {
             'blogData',
             'pdfSummary',
             'wordpressSync',
+            'publishSync',
             'updatedAt'
           ]);
 
         allow delete: if isValidId(userId) && isValidId(outputId) && isVerifiedOwner(userId);
       }
 
-      // Strict per-user encrypted integration credentials (WordPress only)
+      // Strict per-user encrypted publishing integration credentials
       match /integrations/{integrationId} {
-        allow get: if isValidId(userId) && integrationId == 'wordpress' && isVerifiedOwner(userId);
+        allow get: if isValidId(userId) && isAllowedPlatform(integrationId) && isVerifiedOwner(userId);
         allow list: if false;
 
         allow create: if isVerifiedOwner(userId)
           && isValidId(userId)
-          && integrationId == 'wordpress'
-          && isValidWordPressIntegration(incoming(), userId)
+          && isAllowedPlatform(integrationId)
+          && isValidPublishingIntegration(incoming(), userId, integrationId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && exists(/databases/$(database)/documents/users/$(userId));
 
         allow update: if isVerifiedOwner(userId)
           && isValidId(userId)
-          && integrationId == 'wordpress'
-          && isValidWordPressIntegration(incoming(), userId)
+          && isAllowedPlatform(integrationId)
+          && isValidPublishingIntegration(incoming(), userId, integrationId)
           && incoming().userId == existing().userId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
+            'platform',
             'siteUrl',
             'siteHost',
+            'accountLabel',
             'wpUsername',
+            'encryptedSecret',
             'encryptedPassword',
             'iv',
             'authTag',
             'keyVersion',
             'autoPushDraft',
+            'defaultStatus',
+            'dryRun',
+            'config',
             'updatedAt'
           ]);
 
-        allow delete: if isValidId(userId) && integrationId == 'wordpress' && isVerifiedOwner(userId);
+        allow delete: if isValidId(userId) && isAllowedPlatform(integrationId) && isVerifiedOwner(userId);
       }
     }
   }

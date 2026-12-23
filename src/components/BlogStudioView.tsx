@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import DOMPurify from 'dompurify';
 import {
   AlertTriangle,
@@ -10,41 +10,91 @@ import {
   Download,
   ExternalLink,
   Eye,
+  FlaskConical,
   Globe,
   Link2,
   Loader2,
   PenLine,
   Send,
+  SlidersHorizontal,
 } from 'lucide-react';
 import type {
+  ApiRequestInspection,
   GeneratedBlog,
-  WordPressIntegrationRecord,
+  PublishingIntegrationRecord,
+  PublishingPlatform,
+  PublishPostStatus,
+  PublishSyncMeta,
+  SimulatedErrorMode,
   WordPressSyncMeta,
 } from '../types.ts';
+import { PLATFORM_INFO, PLATFORM_LIST } from '../utils/publishingPlatforms.ts';
+import { ApiInspectorDrawer } from './ApiInspectorDrawer.tsx';
 
 interface BlogStudioViewProps {
   blog: GeneratedBlog | null;
   isGenerating: boolean;
-  wpIntegration: WordPressIntegrationRecord | null;
+  activePlatform: PublishingPlatform;
+  integrations: Partial<Record<PublishingPlatform, PublishingIntegrationRecord>>;
+  publishSync: PublishSyncMeta | null;
   wpSync: WordPressSyncMeta | null;
-  isPushingWp: boolean;
+  isPublishing: boolean;
+  dryRun: boolean;
+  simulateError: SimulatedErrorMode;
+  inspection: ApiRequestInspection | null;
+  onChangePlatform: (platform: PublishingPlatform) => void;
+  onToggleDryRun: (enabled: boolean) => void;
+  onChangeSimulateError: (mode: SimulatedErrorMode) => void;
   onOpenRules: () => void;
-  onOpenWpSettings: () => void;
-  onPushToWordPress: () => void;
+  onOpenPublishSettings: () => void;
+  onPublish: (opts: {
+    status: PublishPostStatus;
+    slug?: string;
+    featuredImageUrl?: string;
+    dryRun: boolean;
+    simulateError: SimulatedErrorMode;
+  }) => void;
+  onPreviewPayload: (opts: {
+    status: PublishPostStatus;
+    slug?: string;
+    featuredImageUrl?: string;
+  }) => void;
 }
 
 export function BlogStudioView({
   blog,
   isGenerating,
-  wpIntegration,
+  activePlatform,
+  integrations,
+  publishSync,
   wpSync,
-  isPushingWp,
+  isPublishing,
+  dryRun,
+  simulateError,
+  inspection,
+  onChangePlatform,
+  onToggleDryRun,
+  onChangeSimulateError,
   onOpenRules,
-  onOpenWpSettings,
-  onPushToWordPress,
+  onOpenPublishSettings,
+  onPublish,
+  onPreviewPayload,
 }: BlogStudioViewProps) {
   const [viewMode, setViewMode] = useState<'preview' | 'html'>('preview');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [postStatus, setPostStatus] = useState<PublishPostStatus>('draft');
+  const [showPublishOptions, setShowPublishOptions] = useState(false);
+  const [customSlug, setCustomSlug] = useState('');
+  const [featuredImageUrl, setFeaturedImageUrl] = useState('');
+
+  const activeIntegration = integrations[activePlatform] || null;
+  const activePlatformInfo = PLATFORM_INFO[activePlatform];
+
+  useEffect(() => {
+    if (activeIntegration?.defaultStatus) {
+      setPostStatus(activeIntegration.defaultStatus);
+    }
+  }, [activePlatform, activeIntegration?.defaultStatus]);
 
   const sanitizedHtml = useMemo(() => {
     if (!blog?.blogBodyHtml) return '';
@@ -65,7 +115,7 @@ export function BlogStudioView({
     if (blog.blogTitle) {
       sections.push(`<!-- Blog Title -->\n<!-- ${blog.blogTitle} -->`);
     }
-    sections.push(`<!-- WordPress Excerpt (${blog.wordpressExcerpt.length} chars) -->`);
+    sections.push(`<!-- Excerpt (${blog.wordpressExcerpt.length} chars) -->`);
     sections.push(`<!-- ${blog.wordpressExcerpt} -->\n`);
     sections.push(blog.blogBodyHtml);
     sections.push(`\n<!-- Social Media Post (${blog.socialMediaPost.length} chars) -->`);
@@ -103,8 +153,8 @@ export function BlogStudioView({
         <PenLine className="mx-auto h-9 w-9 text-slate-400" />
         <h3 className="mt-3 text-base font-semibold text-slate-900">No blog article generated yet</h3>
         <p className="mx-auto mt-1 max-w-md text-sm text-slate-600">
-          Upload source material, select a category rule profile in the sidebar, check "Create blog
-          article", and run tasks.
+          Upload source material, select a category rule profile in the sidebar, check &quot;Create blog
+          article&quot;, and run tasks.
         </p>
         <button
           type="button"
@@ -122,8 +172,23 @@ export function BlogStudioView({
   const socialCap = isTechSeo ? 160 : 400;
   const linkedCount = (blog.relatedArticles || []).filter((a) => a.linkedInArticle).length;
 
+  const activePublishSync = publishSync || blog.publishSync || null;
+  const legacyWpSync = !activePublishSync ? (wpSync || blog.wordpressSync || null) : null;
+  const effectiveDryRun = dryRun || Boolean(activeIntegration?.dryRun);
+
+  const handleDispatchPublish = () => {
+    onPublish({
+      status: postStatus,
+      slug: customSlug.trim() || undefined,
+      featuredImageUrl: featuredImageUrl.trim() || undefined,
+      dryRun: effectiveDryRun,
+      simulateError: effectiveDryRun ? simulateError : 'none',
+    });
+  };
+
   return (
     <div className="space-y-6">
+      {/* Header Row */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h2 className="text-xl font-semibold text-slate-900">Generated Blog Article</h2>
@@ -175,7 +240,7 @@ export function BlogStudioView({
               }`}
             >
               <Code2 className="h-3.5 w-3.5" />
-              WordPress HTML
+              HTML Source
             </button>
           </div>
 
@@ -187,85 +252,269 @@ export function BlogStudioView({
             <Download className="h-3.5 w-3.5" />
             Export HTML
           </button>
-
-          {wpIntegration ? (
-            <button
-              type="button"
-              onClick={onPushToWordPress}
-              disabled={isPushingWp}
-              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md bg-blue-700 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800 disabled:opacity-50"
-            >
-              {isPushingWp ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Send className="h-3.5 w-3.5" />
-              )}
-              {isPushingWp
-                ? 'Pushing Draft...'
-                : wpSync || blog.wordpressSync
-                  ? 'Push New WP Draft'
-                  : 'Push Draft to WordPress'}
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onOpenWpSettings}
-              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
-            >
-              <Globe className="h-3.5 w-3.5 text-blue-700" />
-              Connect WordPress
-            </button>
-          )}
         </div>
       </div>
 
-      {/* WordPress Draft Sync Status */}
-      {(wpSync || blog.wordpressSync) && (() => {
-        const activeSync = wpSync || blog.wordpressSync!;
-        return (
-          <div
-            className={`flex flex-wrap items-start justify-between gap-3 rounded-lg border px-4 py-3 text-xs ${
-              activeSync.warning
-                ? 'border-amber-200 bg-amber-50/70 text-amber-950'
-                : 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
-            }`}
-          >
-            <div className="min-w-0 flex-1 space-y-1">
-              <div className="flex flex-wrap items-center gap-2 font-medium">
-                {activeSync.warning ? (
-                  <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" />
+      {/* Multi-Platform Publishing Control Bar */}
+      <section className="rounded-lg border border-slate-200 bg-white p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <Globe className="h-4 w-4 text-blue-700 shrink-0" />
+            <select
+              aria-label="Target publishing platform"
+              value={activePlatform}
+              onChange={(e) => onChangePlatform(e.target.value as PublishingPlatform)}
+              className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
+            >
+              {PLATFORM_LIST.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.shortLabel} {integrations[p.id] ? '✓' : '(Not configured)'}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="Target publish status"
+              value={postStatus}
+              onChange={(e) =>
+                setPostStatus(e.target.value === 'published' ? 'published' : 'draft')
+              }
+              className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-900 focus:border-blue-600 focus:bg-white focus:outline-none"
+            >
+              <option value="draft">Draft</option>
+              <option value="published">Published</option>
+            </select>
+
+            <label className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={effectiveDryRun}
+                onChange={(e) => onToggleDryRun(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
+              />
+              <FlaskConical className="h-3.5 w-3.5 text-blue-700" />
+              <span>Dry Run</span>
+            </label>
+
+            <button
+              type="button"
+              onClick={() => setShowPublishOptions((prev) => !prev)}
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              <span>Slug / Image</span>
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                onPreviewPayload({
+                  status: postStatus,
+                  slug: customSlug.trim() || undefined,
+                  featuredImageUrl: featuredImageUrl.trim() || undefined,
+                })
+              }
+              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
+            >
+              <FlaskConical className="h-3.5 w-3.5 text-slate-600" />
+              Preview Payload
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenPublishSettings}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
+            >
+              {activeIntegration ? 'Configure' : `Connect ${activePlatformInfo.shortLabel}`}
+            </button>
+
+            {activeIntegration ? (
+              <button
+                type="button"
+                onClick={handleDispatchPublish}
+                disabled={isPublishing}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md bg-blue-700 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-blue-800 disabled:opacity-50"
+              >
+                {isPublishing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
-                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" />
+                  <Send className="h-3.5 w-3.5" />
                 )}
-                <span>
-                  WordPress Draft <span className="font-mono tabular-nums">#{activeSync.postId}</span> created on{' '}
-                  <span className="font-mono">{activeSync.siteUrl.replace(/^https?:\/\//, '')}</span>
-                </span>
+                {isPublishing
+                  ? effectiveDryRun
+                    ? 'Simulating (800ms)...'
+                    : `Sending to ${activePlatformInfo.shortLabel}...`
+                  : effectiveDryRun
+                    ? `Simulate ${postStatus === 'published' ? 'Publish' : 'Draft'} (${activePlatformInfo.shortLabel})`
+                    : `${postStatus === 'published' ? 'Publish' : 'Push Draft'} to ${activePlatformInfo.shortLabel}`}
+              </button>
+            ) : effectiveDryRun ? (
+              <button
+                type="button"
+                onClick={onOpenPublishSettings}
+                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-slate-800"
+              >
+                Set Up {activePlatformInfo.shortLabel} Sandbox
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        {showPublishOptions && (
+          <div className="grid grid-cols-1 gap-3 border-t border-slate-100 pt-3 sm:grid-cols-2">
+            <div className="space-y-1">
+              <label htmlFor="pub-custom-slug" className="block text-[11px] font-medium text-slate-700">
+                Custom Slug (optional, auto-generated from title if blank)
+              </label>
+              <input
+                id="pub-custom-slug"
+                type="text"
+                value={customSlug}
+                onChange={(e) => setCustomSlug(e.target.value)}
+                placeholder="my-editorial-article-slug"
+                className="w-full rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs text-slate-800 placeholder:font-sans placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+              />
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="pub-featured-img" className="block text-[11px] font-medium text-slate-700">
+                Featured Image URL (optional HTTPS URL)
+              </label>
+              <input
+                id="pub-featured-img"
+                type="url"
+                value={featuredImageUrl}
+                onChange={(e) => setFeaturedImageUrl(e.target.value)}
+                placeholder="https://cdn.example.com/cover-image.jpg"
+                className="w-full rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+              />
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Unified Multi-Platform Publish Status Banner */}
+      {activePublishSync && (
+        <div
+          className={`flex flex-wrap items-start justify-between gap-3 rounded-lg border px-4 py-3 text-xs ${
+            activePublishSync.warning || activePublishSync.dryRun
+              ? 'border-amber-200 bg-amber-50/70 text-amber-950'
+              : 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
+          }`}
+        >
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-2 font-medium">
+              {activePublishSync.warning || activePublishSync.dryRun ? (
+                <FlaskConical className="h-4 w-4 shrink-0 text-amber-700" />
+              ) : (
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" />
+              )}
+              <span>
+                {PLATFORM_INFO[activePublishSync.platform]?.shortLabel || activePublishSync.platform}{' '}
+                {activePublishSync.dryRun ? 'Dry-Run' : 'Live'}{' '}
+                {activePublishSync.status === 'published' ? 'Published' : 'Draft'}{' '}
+                <span className="font-mono tabular-nums">#{activePublishSync.postId}</span>
+                {activePublishSync.siteUrl
+                  ? ` on ${activePublishSync.siteUrl.replace(/^https?:\/\//, '')}`
+                  : ''}
+              </span>
+              {typeof activePublishSync.tagCount === 'number' && activePublishSync.tagCount > 0 && (
                 <span className="text-slate-600 font-normal">
-                  · Category: Uncategorized
-                  {typeof activeSync.tagCount === 'number' && activeSync.tagCount > 0
-                    ? ` · ${activeSync.tagCount} tag${activeSync.tagCount === 1 ? '' : 's'} attached`
-                    : ''}
-                  {activeSync.metaApplied ? ' · Social meta saved' : ''}
+                  · {activePublishSync.tagCount} tag{activePublishSync.tagCount === 1 ? '' : 's'}
                 </span>
-              </div>
-              {activeSync.warning && (
-                <p className="text-[11px] leading-relaxed text-amber-900">{activeSync.warning}</p>
               )}
             </div>
+            {activePublishSync.warning && (
+              <p className="text-[11px] leading-relaxed text-amber-900">{activePublishSync.warning}</p>
+            )}
+          </div>
 
+          {/^https?:\/\//i.test(activePublishSync.editUrl || activePublishSync.externalUrl) && (
             <a
-              href={/^https?:\/\//i.test(activeSync.editUrl) ? activeSync.editUrl : '#'}
+              href={activePublishSync.editUrl || activePublishSync.externalUrl}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50"
             >
-              <span>Open in WP Editor</span>
+              <span>
+                {activePublishSync.dryRun
+                  ? 'Sample URL'
+                  : `Open in ${PLATFORM_INFO[activePublishSync.platform]?.shortLabel || 'Platform'}`}
+              </span>
               <ExternalLink className="h-3 w-3" />
             </a>
+          )}
+        </div>
+      )}
+
+      {/* Legacy WordPress Draft Sync Status (for previously saved WordPress-only records) */}
+      {legacyWpSync && (
+        <div
+          className={`flex flex-wrap items-start justify-between gap-3 rounded-lg border px-4 py-3 text-xs ${
+            legacyWpSync.warning
+              ? 'border-amber-200 bg-amber-50/70 text-amber-950'
+              : 'border-emerald-200 bg-emerald-50/70 text-emerald-950'
+          }`}
+        >
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-2 font-medium">
+              {legacyWpSync.warning ? (
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" />
+              ) : (
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" />
+              )}
+              <span>
+                WordPress Draft <span className="font-mono tabular-nums">#{legacyWpSync.postId}</span> created on{' '}
+                <span className="font-mono">{legacyWpSync.siteUrl.replace(/^https?:\/\//, '')}</span>
+              </span>
+              <span className="text-slate-600 font-normal">
+                · Category: Uncategorized
+                {typeof legacyWpSync.tagCount === 'number' && legacyWpSync.tagCount > 0
+                  ? ` · ${legacyWpSync.tagCount} tag${legacyWpSync.tagCount === 1 ? '' : 's'} attached`
+                  : ''}
+                {legacyWpSync.metaApplied ? ' · Social meta saved' : ''}
+              </span>
+            </div>
+            {legacyWpSync.warning && (
+              <p className="text-[11px] leading-relaxed text-amber-900">{legacyWpSync.warning}</p>
+            )}
           </div>
-        );
-      })()}
+
+          <a
+            href={/^https?:\/\//i.test(legacyWpSync.editUrl) ? legacyWpSync.editUrl : '#'}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 whitespace-nowrap shrink-0 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50"
+          >
+            <span>Open in WP Editor</span>
+            <ExternalLink className="h-3 w-3" />
+          </a>
+        </div>
+      )}
+
+      {/* Collapsible API Request Inspector */}
+      {(inspection || effectiveDryRun) && (
+        <ApiInspectorDrawer
+          inspection={inspection}
+          simulateError={simulateError}
+          onChangeSimulateError={onChangeSimulateError}
+          onRunDryRunSimulation={
+            activeIntegration
+              ? () =>
+                  onPublish({
+                    status: postStatus,
+                    slug: customSlug.trim() || undefined,
+                    featuredImageUrl: featuredImageUrl.trim() || undefined,
+                    dryRun: true,
+                    simulateError,
+                  })
+              : undefined
+          }
+          isSimulating={isPublishing}
+          defaultOpen={Boolean(inspection && inspection.responseStatus >= 400)}
+        />
+      )}
 
       {/* Blog Title (for Food / Islamic / Lifestyle) */}
       {blog.blogTitle && (
@@ -289,11 +538,11 @@ export function BlogStudioView({
         </div>
       )}
 
-      {/* WordPress Excerpt */}
+      {/* Excerpt */}
       <div className="rounded-lg border border-slate-200 bg-white p-5">
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-slate-500">
-            {isTechSeo ? '1. WordPress Excerpt' : '2. WordPress Excerpt'} ·{' '}
+            {isTechSeo ? '1. Excerpt / Summary' : '2. Excerpt / Summary'} ·{' '}
             <span className="font-mono tabular-nums text-slate-700">
               {blog.wordpressExcerpt.length} chars (target 140–160)
             </span>
@@ -330,7 +579,7 @@ export function BlogStudioView({
             ) : (
               <Copy className="h-3.5 w-3.5" />
             )}
-            {copiedKey === 'body' ? 'Copied HTML' : 'Copy WordPress HTML'}
+            {copiedKey === 'body' ? 'Copied HTML' : 'Copy HTML Body'}
           </button>
         </div>
 

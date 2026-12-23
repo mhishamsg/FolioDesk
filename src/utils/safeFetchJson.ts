@@ -24,9 +24,15 @@ export async function safeReadJsonResponse<T = Record<string, unknown>>(
   }
 
   if (parsed && typeof parsed === 'object') {
-    const errField = (parsed as { error?: unknown }).error;
+    const obj = parsed as { error?: unknown; inspection?: unknown };
     if (!res.ok) {
-      throw new Error(typeof errField === 'string' && errField.trim() ? errField : fallbackError);
+      const err = new Error(
+        typeof obj.error === 'string' && obj.error.trim() ? obj.error : fallbackError
+      ) as Error & { inspection?: unknown };
+      if (obj.inspection) {
+        err.inspection = obj.inspection;
+      }
+      throw err;
     }
     return parsed as T;
   }

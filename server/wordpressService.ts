@@ -1,41 +1,21 @@
 import crypto from 'crypto';
-import type { GeneratedBlog, WordPressSyncMeta } from '../src/types.ts';
+import type { GeneratedBlog, PublishPostStatus, WordPressSyncMeta } from '../src/types.ts';
 import { UnsafeUrlError, validatePublicHttpsUrl } from './urlSafety.ts';
-
-const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32);
+import { getPublishingVaultKey } from './publishers/vault.ts';
 
 function getVaultKey(requestedVersion?: string): {
   key: Buffer;
   keyVersion: 'v1-env' | 'v1-session';
   usesPersistentSecret: boolean;
 } {
-  const configured = (process.env.WORDPRESS_CREDENTIAL_SECRET || '').trim();
-  if (configured.length >= 16) {
-    if (requestedVersion === 'v1-session') {
-      throw new WordPressError(
-        'Your saved WordPress credentials used a temporary session key before the persistent secret was configured. Please re-enter your Application Password in WordPress Settings.',
-        409
-      );
-    }
-    return {
-      key: crypto.createHash('sha256').update(configured, 'utf8').digest(),
-      keyVersion: 'v1-env',
-      usesPersistentSecret: true,
-    };
-  }
-
-  if (requestedVersion === 'v1-env') {
+  try {
+    return getPublishingVaultKey(requestedVersion);
+  } catch (err) {
     throw new WordPressError(
-      'WORDPRESS_CREDENTIAL_SECRET is missing on the server, so previously encrypted WordPress credentials cannot be decrypted. Configure WORDPRESS_CREDENTIAL_SECRET in Settings > Secrets or reconnect your site.',
+      err instanceof Error ? err.message : 'Unable to initialize credential vault.',
       409
     );
   }
-
-  return {
-    key: EPHEMERAL_SESSION_SECRET,
-    keyVersion: 'v1-session',
-    usesPersistentSecret: false,
-  };
 }
 
 export class WordPressError extends Error {
@@ -404,12 +384,15 @@ async function resolveWordPressTagIds(params: {
   return Array.from(new Set(tagIds));
 }
 
-export async function pushBlogDraftToWordPress(params: {
+export async function pushBlogToWordPress(params: {
   siteUrl: string;
   wpUsername: string;
   applicationPassword: string;
   blog: GeneratedBlog;
-}): Promise<WordPressSyncMeta> {
+  status?: PublishPostStatus;
+  slug?: string;
+}): Promise<WordPressSyncMeta & { targetStatus: PublishPostStatus; responseStatus: number; responseBody: unknown }> {
+  const targetStatus: PublishPostStatus = params.status === 'published' ? 'published' : 'draft';
   const authHeader = buildBasicAuthHeader(params.wpUsername, params.applicationPassword);
   const { title, contentHtml } = extractTitleAndBodyForWordPress(params.blog);
   const tagIds = await resolveWordPressTagIds({
@@ -435,8 +418,11 @@ export async function pushBlogDraftToWordPress(params: {
     title,
     content: contentHtml,
     excerpt: params.blog.wordpressExcerpt || '',
-    status: 'draft',
+    status: targetStatus === 'published' ? 'publish' : 'draft',
   };
+  if (params.slug?.trim()) {
+    basePostPayload.slug = params.slug.trim();
+  }
   if (tagIds.length > 0) {
     basePostPayload.tags = tagIds;
   }
@@ -518,9 +504,32 @@ export async function pushBlogDraftToWordPress(params: {
     previewUrl: typeof created.link === 'string' ? created.link : undefined,
     siteUrl: params.siteUrl,
     status: 'draft',
+    targetStatus,
     tagCount: tagIds.length,
     metaApplied,
     warning,
     syncedAtMs: Date.now(),
+    responseStatus: postResp.status,
+    responseBody: created,
+  };
+}
+
+export async function pushBlogDraftToWordPress(params: {
+  siteUrl: string;
+  wpUsername: string;
+  applicationPassword: string;
+  blog: GeneratedBlog;
+}): Promise<WordPressSyncMeta> {
+  const result = await pushBlogToWordPress({ ...params, status: 'draft' });
+  return {
+    postId: result.postId,
+    editUrl: result.editUrl,
+    previewUrl: result.previewUrl,
+    siteUrl: result.siteUrl,
+    status: 'draft',
+    tagCount: result.tagCount,
+    metaApplied: result.metaApplied,
+    warning: result.warning,
+    syncedAtMs: result.syncedAtMs,
   };
 }

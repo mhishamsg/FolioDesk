@@ -25,11 +25,25 @@ import type {
   GeneratedReport,
   OutputTaskType,
   PdfSummaryMeta,
+  PublishingIntegrationRecord,
+  PublishingPlatform,
+  PublishingPlatformConfig,
+  PublishPostStatus,
+  PublishSyncMeta,
   TaskId,
   UserOutputRecord,
   WordPressIntegrationRecord,
   WordPressSyncMeta,
 } from '../types.ts';
+
+export const PUBLISHING_PLATFORMS: PublishingPlatform[] = [
+  'wordpress',
+  'ghost',
+  'webflow',
+  'shopify',
+  'beehiiv',
+  'hashnode',
+];
 
 export const OUTPUTS_PAGE_SIZE = 20;
 
@@ -180,6 +194,23 @@ function compactBlog(blog: GeneratedBlog): GeneratedBlog {
       linkedInArticle: Boolean(r.linkedInArticle),
     })),
     wordpressSync: blog.wordpressSync ? compactWordPressSync(blog.wordpressSync) : undefined,
+    publishSync: blog.publishSync ? compactPublishSync(blog.publishSync) : undefined,
+  });
+}
+
+function compactPublishSync(sync: PublishSyncMeta): PublishSyncMeta {
+  return stripUndefinedDeep({
+    platform: sync.platform,
+    postId: truncateText(String(sync.postId || ''), 160),
+    externalUrl: truncateText(sync.externalUrl || '', 500),
+    editUrl: sync.editUrl ? truncateText(sync.editUrl, 500) : undefined,
+    siteUrl: truncateText(sync.siteUrl || '', 256),
+    status: sync.status === 'published' ? 'published' : 'draft',
+    dryRun: Boolean(sync.dryRun),
+    tagCount: typeof sync.tagCount === 'number' ? sync.tagCount : undefined,
+    metaApplied: typeof sync.metaApplied === 'boolean' ? sync.metaApplied : undefined,
+    warning: sync.warning ? truncateText(sync.warning, 500) : undefined,
+    syncedAtMs: Number(sync.syncedAtMs) || Date.now(),
   });
 }
 
@@ -307,6 +338,7 @@ export interface SaveOutputInput {
   blogData?: GeneratedBlog | null;
   pdfSummary?: PdfSummaryMeta | null;
   wordpressSync?: WordPressSyncMeta | null;
+  publishSync?: PublishSyncMeta | null;
 }
 
 export async function saveUserOutput(input: SaveOutputInput): Promise<string> {
@@ -346,6 +378,9 @@ export async function saveUserOutput(input: SaveOutputInput): Promise<string> {
   if (input.wordpressSync) {
     docPayload.wordpressSync = compactWordPressSync(input.wordpressSync);
   }
+  if (input.publishSync) {
+    docPayload.publishSync = compactPublishSync(input.publishSync);
+  }
 
   try {
     await setDoc(doc(db, 'users', input.userId, 'outputs', outputId), docPayload);
@@ -371,6 +406,27 @@ export async function updateOutputWordPressSync(
   }
 }
 
+export async function updateOutputPublishSync(
+  userId: string,
+  outputId: string,
+  sync: PublishSyncMeta,
+  legacyWpSync?: WordPressSyncMeta
+): Promise<void> {
+  const path = `users/${userId}/outputs/${outputId}`;
+  try {
+    const patch: Record<string, unknown> = {
+      publishSync: compactPublishSync(sync),
+      updatedAt: serverTimestamp(),
+    };
+    if (legacyWpSync) {
+      patch.wordpressSync = compactWordPressSync(legacyWpSync);
+    }
+    await updateDoc(doc(db, 'users', userId, 'outputs', outputId), patch);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 function mapDocToOutputRecord(snap: QueryDocumentSnapshot): UserOutputRecord {
   const d = snap.data();
   const createdTs = d.createdAt instanceof Timestamp ? d.createdAt.toMillis() : Date.now();
@@ -391,6 +447,7 @@ function mapDocToOutputRecord(snap: QueryDocumentSnapshot): UserOutputRecord {
     blogData: d.blogData as GeneratedBlog | undefined,
     pdfSummary: d.pdfSummary as PdfSummaryMeta | undefined,
     wordpressSync: d.wordpressSync as WordPressSyncMeta | undefined,
+    publishSync: d.publishSync as PublishSyncMeta | undefined,
     createdAtMs: createdTs,
     updatedAtMs: updatedTs,
   };
@@ -575,6 +632,209 @@ export async function deleteWordPressIntegration(userId: string): Promise<void> 
   const path = `users/${userId}/integrations/wordpress`;
   try {
     await deleteDoc(doc(db, 'users', userId, 'integrations', 'wordpress'));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+function compactPublishingConfig(
+  cfg?: PublishingPlatformConfig
+): PublishingPlatformConfig | undefined {
+  if (!cfg) return undefined;
+  const out: PublishingPlatformConfig = {};
+  if (cfg.collectionId) out.collectionId = truncateText(cfg.collectionId, 160);
+  if (cfg.blogId) out.blogId = truncateText(cfg.blogId, 160);
+  if (cfg.publicationId) out.publicationId = truncateText(cfg.publicationId, 160);
+  if (cfg.nameField) out.nameField = truncateText(cfg.nameField, 80);
+  if (cfg.slugField) out.slugField = truncateText(cfg.slugField, 80);
+  if (cfg.bodyField) out.bodyField = truncateText(cfg.bodyField, 80);
+  if (cfg.excerptField) out.excerptField = truncateText(cfg.excerptField, 80);
+  if (cfg.imageField) out.imageField = truncateText(cfg.imageField, 80);
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function mapDocToPublishingIntegration(
+  platform: PublishingPlatform,
+  userId: string,
+  d: Record<string, unknown>
+): PublishingIntegrationRecord {
+  const encryptedSecret = String(d.encryptedSecret || d.encryptedPassword || '');
+  const accountLabel = String(d.accountLabel || d.wpUsername || d.siteHost || platform);
+  return {
+    userId: String(d.userId || userId),
+    platform: (d.platform as PublishingPlatform) || platform,
+    siteUrl: String(d.siteUrl || ''),
+    siteHost: String(d.siteHost || ''),
+    accountLabel,
+    wpUsername: d.wpUsername ? String(d.wpUsername) : undefined,
+    encryptedSecret,
+    encryptedPassword: d.encryptedPassword ? String(d.encryptedPassword) : undefined,
+    iv: String(d.iv || ''),
+    authTag: String(d.authTag || ''),
+    keyVersion: String(d.keyVersion || ''),
+    autoPushDraft: Boolean(d.autoPushDraft),
+    defaultStatus: d.defaultStatus === 'published' ? 'published' : 'draft',
+    dryRun: Boolean(d.dryRun),
+    config: d.config ? (d.config as PublishingPlatformConfig) : undefined,
+    createdAtMs: d.createdAt instanceof Timestamp ? d.createdAt.toMillis() : undefined,
+    updatedAtMs: d.updatedAt instanceof Timestamp ? d.updatedAt.toMillis() : undefined,
+  };
+}
+
+export async function getAllPublishingIntegrations(
+  userId: string
+): Promise<Partial<Record<PublishingPlatform, PublishingIntegrationRecord>>> {
+  const result: Partial<Record<PublishingPlatform, PublishingIntegrationRecord>> = {};
+  const snaps = await Promise.all(
+    PUBLISHING_PLATFORMS.map(async (platform) => {
+      const path = `users/${userId}/integrations/${platform}`;
+      try {
+        const snap = await getDoc(doc(db, 'users', userId, 'integrations', platform));
+        return { platform, snap };
+      } catch (error) {
+        handleFirestoreError(error, OperationType.GET, path);
+      }
+    })
+  );
+
+  for (const { platform, snap } of snaps) {
+    if (snap.exists()) {
+      result[platform] = mapDocToPublishingIntegration(
+        platform,
+        userId,
+        (snap.data() || {}) as Record<string, unknown>
+      );
+    }
+  }
+  return result;
+}
+
+export async function savePublishingIntegration(params: {
+  userId: string;
+  platform: PublishingPlatform;
+  siteUrl: string;
+  siteHost: string;
+  accountLabel: string;
+  encryptedSecret: string;
+  iv: string;
+  authTag: string;
+  keyVersion: string;
+  autoPushDraft: boolean;
+  defaultStatus: PublishPostStatus;
+  dryRun: boolean;
+  config?: PublishingPlatformConfig;
+}): Promise<PublishingIntegrationRecord> {
+  const path = `users/${params.userId}/integrations/${params.platform}`;
+  const ref = doc(db, 'users', params.userId, 'integrations', params.platform);
+
+  let existingSnap: DocumentSnapshot;
+  try {
+    existingSnap = await getDoc(ref);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+
+  const safeConfig = compactPublishingConfig(params.config);
+  const safeSecret = truncateText(params.encryptedSecret, 2048);
+  const safeLabel = truncateText(params.accountLabel, 160) || params.platform;
+
+  const baseFields: Record<string, unknown> = {
+    platform: params.platform,
+    siteUrl: truncateText(params.siteUrl, 256),
+    siteHost: truncateText(params.siteHost, 253),
+    accountLabel: safeLabel,
+    encryptedSecret: safeSecret,
+    iv: truncateText(params.iv, 64),
+    authTag: truncateText(params.authTag, 64),
+    keyVersion: truncateText(params.keyVersion, 32),
+    autoPushDraft: Boolean(params.autoPushDraft),
+    defaultStatus: params.defaultStatus === 'published' ? 'published' : 'draft',
+    dryRun: Boolean(params.dryRun),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (params.platform === 'wordpress') {
+    baseFields.wpUsername = truncateText(safeLabel, 120);
+    baseFields.encryptedPassword = safeSecret;
+  }
+  if (safeConfig) {
+    baseFields.config = safeConfig;
+  }
+
+  if (!existingSnap.exists()) {
+    try {
+      await setDoc(ref, {
+        userId: params.userId,
+        ...baseFields,
+        createdAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  } else {
+    try {
+      await updateDoc(ref, baseFields);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
+  }
+
+  return {
+    userId: params.userId,
+    platform: params.platform,
+    siteUrl: String(baseFields.siteUrl),
+    siteHost: String(baseFields.siteHost),
+    accountLabel: safeLabel,
+    wpUsername: params.platform === 'wordpress' ? truncateText(safeLabel, 120) : undefined,
+    encryptedSecret: safeSecret,
+    encryptedPassword: params.platform === 'wordpress' ? safeSecret : undefined,
+    iv: String(baseFields.iv),
+    authTag: String(baseFields.authTag),
+    keyVersion: String(baseFields.keyVersion),
+    autoPushDraft: Boolean(params.autoPushDraft),
+    defaultStatus: params.defaultStatus === 'published' ? 'published' : 'draft',
+    dryRun: Boolean(params.dryRun),
+    config: safeConfig,
+    updatedAtMs: Date.now(),
+  };
+}
+
+export async function updatePublishingPreferences(
+  userId: string,
+  platform: PublishingPlatform,
+  prefs: {
+    autoPushDraft?: boolean;
+    defaultStatus?: PublishPostStatus;
+    dryRun?: boolean;
+  }
+): Promise<void> {
+  const path = `users/${userId}/integrations/${platform}`;
+  const patch: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (typeof prefs.autoPushDraft === 'boolean') {
+    patch.autoPushDraft = prefs.autoPushDraft;
+  }
+  if (prefs.defaultStatus === 'draft' || prefs.defaultStatus === 'published') {
+    patch.defaultStatus = prefs.defaultStatus;
+  }
+  if (typeof prefs.dryRun === 'boolean') {
+    patch.dryRun = prefs.dryRun;
+  }
+  try {
+    await updateDoc(doc(db, 'users', userId, 'integrations', platform), patch);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deletePublishingIntegration(
+  userId: string,
+  platform: PublishingPlatform
+): Promise<void> {
+  const path = `users/${userId}/integrations/${platform}`;
+  try {
+    await deleteDoc(doc(db, 'users', userId, 'integrations', platform));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

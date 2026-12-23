@@ -19,6 +19,7 @@ import {
   Upload,
 } from 'lucide-react';
 import type {
+  ApiRequestInspection,
   BlogCategoryId,
   BlogRuleSet,
   ExtractionResult,
@@ -26,12 +27,16 @@ import type {
   GeneratedReport,
   OutputTaskType,
   PdfSummaryMeta,
+  PublishingIntegrationRecord,
+  PublishingPlatform,
+  PublishPostStatus,
+  PublishSyncMeta,
   ReportStyle,
+  SimulatedErrorMode,
   TaskChecklistState,
   TaskId,
   UploadedFileMeta,
   UserOutputRecord,
-  WordPressIntegrationRecord,
   WordPressSyncMeta,
 } from './types.ts';
 import { auth, getAuthHeaders, signInWithGoogle, signOutUser } from './firebase.ts';
@@ -39,11 +44,12 @@ import {
   deleteUserOutput,
   ensureUserProfile,
   fetchUserOutputsPage,
+  getAllPublishingIntegrations,
   getUserRegistrationStatus,
-  getWordPressIntegration,
   saveUserOutput,
   TERMS_URL,
-  updateOutputWordPressSync,
+  updateOutputPublishSync,
+  updatePublishingPreferences,
 } from './services/firestoreOutputs.ts';
 import { ExtractedDataView } from './components/ExtractedDataView.tsx';
 import { ReportView } from './components/ReportView.tsx';
@@ -53,11 +59,14 @@ import { RulesModal } from './components/RulesModal.tsx';
 import { SignInScreen } from './components/SignInScreen.tsx';
 import { HistoryView } from './components/HistoryView.tsx';
 import { TermsModal } from './components/TermsModal.tsx';
-import { WordPressModal } from './components/WordPressModal.tsx';
+import { PublishingSettingsModal } from './components/PublishingSettingsModal.tsx';
 import { createSampleFilesForCategory } from './components/SampleLoader.ts';
+import { PLATFORM_INFO } from './utils/publishingPlatforms.ts';
 import { safeReadJsonResponse } from './utils/safeFetchJson.ts';
 
 const TERMS_ACCEPTED_STORAGE_KEY = 'foliodesk_terms_accepted_v1';
+const ACTIVE_PLATFORM_STORAGE_KEY = 'foliodesk_active_publisher_v1';
+const DRY_RUN_STORAGE_KEY = 'foliodesk_dry_run_v1';
 
 function serializeExtractionContext(extraction: ExtractionResult | null | undefined): string {
   if (!extraction) return '';
@@ -187,10 +196,31 @@ export default function App() {
   const [deletingOutputId, setDeletingOutputId] = useState<string | null>(null);
   const [activeOutputId, setActiveOutputId] = useState<string | null>(null);
 
-  const [wpIntegration, setWpIntegration] = useState<WordPressIntegrationRecord | null>(null);
-  const [wpModalOpen, setWpModalOpen] = useState(false);
+  const [publishingIntegrations, setPublishingIntegrations] = useState<
+    Partial<Record<PublishingPlatform, PublishingIntegrationRecord>>
+  >({});
+  const [activePublishPlatform, setActivePublishPlatform] = useState<PublishingPlatform>(() => {
+    try {
+      const stored = localStorage.getItem(ACTIVE_PLATFORM_STORAGE_KEY) as PublishingPlatform | null;
+      if (stored && PLATFORM_INFO[stored]) return stored;
+    } catch {
+      // Ignore storage failure
+    }
+    return 'wordpress';
+  });
+  const [globalDryRun, setGlobalDryRun] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(DRY_RUN_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [simulateErrorMode, setSimulateErrorMode] = useState<SimulatedErrorMode>('none');
+  const [publishModalOpen, setPublishModalOpen] = useState(false);
+  const [publishSync, setPublishSync] = useState<PublishSyncMeta | null>(null);
   const [wpSync, setWpSync] = useState<WordPressSyncMeta | null>(null);
-  const [isPushingWp, setIsPushingWp] = useState(false);
+  const [publishInspection, setPublishInspection] = useState<ApiRequestInspection | null>(null);
+  const [isPublishingPost, setIsPublishingPost] = useState(false);
 
   // PDF outputs (blob URLs — transient in browser memory only)
   const [mergedDataPdfUrl, setMergedDataPdfUrl] = useState<string | null>(null);
@@ -278,8 +308,10 @@ export default function App() {
         setHistoryHasMore(false);
         setHistoryCursors([null]);
         setActiveOutputId(null);
-        setWpIntegration(null);
+        setPublishingIntegrations({});
+        setPublishSync(null);
         setWpSync(null);
+        setPublishInspection(null);
         setMergedDataPdfUrl((prev) => {
           if (prev) URL.revokeObjectURL(prev);
           return null;
@@ -320,12 +352,12 @@ export default function App() {
         // Ignore non-critical index stats error
       });
 
-    getWordPressIntegration(user.uid)
-      .then((integration) => {
-        setWpIntegration(integration);
+    getAllPublishingIntegrations(user.uid)
+      .then((records) => {
+        setPublishingIntegrations(records);
       })
       .catch(() => {
-        // Handled cleanly if user opens WordPress Settings
+        // Handled cleanly if user opens Publishing Settings
       });
   }, [user]);
 
@@ -628,42 +660,137 @@ export default function App() {
     return { totalPages: parsedTotal, fileBreakdown: parsedBreakdown };
   };
 
-  const pushDraftToWordPress = async (
-    integration: WordPressIntegrationRecord,
-    targetBlog: GeneratedBlog
-  ): Promise<WordPressSyncMeta> => {
-    setIsPushingWp(true);
+  const handleSelectPublishPlatform = (platform: PublishingPlatform) => {
+    setActivePublishPlatform(platform);
+    try {
+      localStorage.setItem(ACTIVE_PLATFORM_STORAGE_KEY, platform);
+    } catch {
+      // Ignore storage error
+    }
+  };
+
+  const handleToggleGlobalDryRun = async (enabled: boolean) => {
+    setGlobalDryRun(enabled);
+    try {
+      localStorage.setItem(DRY_RUN_STORAGE_KEY, String(enabled));
+    } catch {
+      // Ignore storage error
+    }
+    const activeInteg = publishingIntegrations[activePublishPlatform];
+    if (user && activeInteg) {
+      try {
+        await updatePublishingPreferences(user.uid, activePublishPlatform, { dryRun: enabled });
+        setPublishingIntegrations((prev) => ({
+          ...prev,
+          [activePublishPlatform]: { ...activeInteg, dryRun: enabled, updatedAtMs: Date.now() },
+        }));
+      } catch {
+        // Non-fatal preference update
+      }
+    }
+  };
+
+  const publishBlogToPlatform = async (
+    integration: PublishingIntegrationRecord,
+    targetBlog: GeneratedBlog,
+    opts?: {
+      status?: PublishPostStatus;
+      slug?: string;
+      featuredImageUrl?: string;
+      dryRun?: boolean;
+      simulateError?: SimulatedErrorMode;
+    }
+  ): Promise<{
+    publishSync: PublishSyncMeta;
+    wordpressSync?: WordPressSyncMeta;
+    inspection?: ApiRequestInspection;
+  }> => {
+    setIsPublishingPost(true);
     try {
       const authHeaders = await getAuthHeaders();
-      const res = await fetch('/api/wordpress/publish-draft', {
+      const effectiveStatus = opts?.status || integration.defaultStatus || 'draft';
+      const effectiveDryRun =
+        typeof opts?.dryRun === 'boolean' ? opts.dryRun : globalDryRun || Boolean(integration.dryRun);
+
+      const res = await fetch('/api/publishing/publish', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           ...authHeaders,
         },
         body: JSON.stringify({
-          integration: {
-            siteUrl: integration.siteUrl,
-            siteHost: integration.siteHost,
-            wpUsername: integration.wpUsername,
-            encryptedPassword: integration.encryptedPassword,
-            iv: integration.iv,
-            authTag: integration.authTag,
-            keyVersion: integration.keyVersion,
-          },
+          integration,
           blog: targetBlog,
+          payloadOverrides: {
+            status: effectiveStatus,
+            slug: opts?.slug,
+            featuredImageUrl: opts?.featuredImageUrl,
+          },
+          dryRun: effectiveDryRun,
+          simulateError: effectiveDryRun ? opts?.simulateError || 'none' : 'none',
         }),
       });
-      const data = await safeReadJsonResponse<{ wordpressSync?: WordPressSyncMeta; error?: string }>(
-        res,
-        'Failed to push draft to WordPress.'
-      );
-      if (!data.wordpressSync) {
-        throw new Error(data.error || 'Failed to push draft to WordPress.');
+      const data = await safeReadJsonResponse<{
+        publishSync?: PublishSyncMeta;
+        wordpressSync?: WordPressSyncMeta;
+        inspection?: ApiRequestInspection;
+        error?: string;
+      }>(res, `Failed to publish to ${PLATFORM_INFO[integration.platform].shortLabel}.`);
+
+      if (data.inspection) {
+        setPublishInspection(data.inspection);
       }
-      return data.wordpressSync;
+      if (!data.publishSync) {
+        throw new Error(data.error || 'Publishing returned no sync result.');
+      }
+      return {
+        publishSync: data.publishSync,
+        wordpressSync: data.wordpressSync,
+        inspection: data.inspection,
+      };
+    } catch (err) {
+      const withInspection = err as Error & { inspection?: ApiRequestInspection };
+      if (withInspection.inspection) {
+        setPublishInspection(withInspection.inspection);
+      }
+      throw err;
     } finally {
-      setIsPushingWp(false);
+      setIsPublishingPost(false);
+    }
+  };
+
+  const handlePreviewPayload = async (opts: {
+    status: PublishPostStatus;
+    slug?: string;
+    featuredImageUrl?: string;
+  }) => {
+    if (!blog) return;
+    setErrorBanner(null);
+    const activeInteg = publishingIntegrations[activePublishPlatform];
+    try {
+      const authHeaders = await getAuthHeaders();
+      const res = await fetch('/api/publishing/preview', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders,
+        },
+        body: JSON.stringify({
+          platform: activePublishPlatform,
+          integration: activeInteg || undefined,
+          blog,
+          payloadOverrides: opts,
+        }),
+      });
+      const data = await safeReadJsonResponse<{
+        inspection?: ApiRequestInspection;
+        error?: string;
+      }>(res, 'Unable to preview API payload.');
+      if (data.inspection) {
+        setPublishInspection(data.inspection);
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Unable to preview API payload.');
     }
   };
 
@@ -672,7 +799,9 @@ export default function App() {
     sourceExtraction?: ExtractionResult | null
   ): Promise<GeneratedBlog> => {
     setRunningTask('blog');
+    setPublishSync(null);
     setWpSync(null);
+    setPublishInspection(null);
     const authHeaders = await getAuthHeaders();
     const formData = new FormData();
     currentFiles.forEach((f) => formData.append('files', f.file));
@@ -759,19 +888,32 @@ export default function App() {
         mergePdfMeta = await runMergePdfs();
       }
 
+      let latestPublishSync: PublishSyncMeta | undefined;
       let latestWpSync: WordPressSyncMeta | undefined;
+      const activeIntegration = publishingIntegrations[activePublishPlatform];
       if (tasks.blog) {
         currentBlog = await runBlogGeneration(files, currentExtraction);
-        if (currentBlog && wpIntegration && wpIntegration.autoPushDraft) {
+        if (currentBlog && activeIntegration && activeIntegration.autoPushDraft) {
           try {
-            latestWpSync = await pushDraftToWordPress(wpIntegration, currentBlog);
-            currentBlog = { ...currentBlog, wordpressSync: latestWpSync };
+            const published = await publishBlogToPlatform(activeIntegration, currentBlog, {
+              status: activeIntegration.defaultStatus || 'draft',
+              dryRun: globalDryRun || Boolean(activeIntegration.dryRun),
+              simulateError: 'none',
+            });
+            latestPublishSync = published.publishSync;
+            latestWpSync = published.wordpressSync;
+            currentBlog = {
+              ...currentBlog,
+              publishSync: latestPublishSync,
+              wordpressSync: latestWpSync,
+            };
             setBlog(currentBlog);
-            setWpSync(latestWpSync);
-          } catch (wpErr) {
+            setPublishSync(latestPublishSync);
+            setWpSync(latestWpSync || null);
+          } catch (pubErr) {
             setErrorBanner(
-              `Blog article generated and saved to My Outputs, but automatic WordPress Draft push failed: ${
-                wpErr instanceof Error ? wpErr.message : 'Unknown error'
+              `Blog article generated and saved to My Outputs, but automatic ${PLATFORM_INFO[activePublishPlatform].shortLabel} push failed: ${
+                pubErr instanceof Error ? pubErr.message : 'Unknown error'
               }`
             );
           }
@@ -822,6 +964,7 @@ export default function App() {
         blogData: tasks.blog ? currentBlog : undefined,
         pdfSummary,
         wordpressSync: latestWpSync,
+        publishSync: latestPublishSync,
       });
       setActiveOutputId(savedOutputId);
 
@@ -841,23 +984,46 @@ export default function App() {
     }
   };
 
-  const handleManualPushWordPress = async () => {
+  const handleManualPublish = async (opts: {
+    status: PublishPostStatus;
+    slug?: string;
+    featuredImageUrl?: string;
+    dryRun: boolean;
+    simulateError: SimulatedErrorMode;
+  }) => {
     if (!user || !blog) return;
-    if (!wpIntegration) {
-      setWpModalOpen(true);
+    const integration = publishingIntegrations[activePublishPlatform];
+    if (!integration) {
+      setPublishModalOpen(true);
       return;
     }
     setErrorBanner(null);
     try {
-      const sync = await pushDraftToWordPress(wpIntegration, blog);
-      setWpSync(sync);
-      setBlog((prev) => (prev ? { ...prev, wordpressSync: sync } : prev));
+      const published = await publishBlogToPlatform(integration, blog, opts);
+      setPublishSync(published.publishSync);
+      setWpSync(published.wordpressSync || null);
+      setBlog((prev) =>
+        prev
+          ? {
+              ...prev,
+              publishSync: published.publishSync,
+              wordpressSync: published.wordpressSync || prev.wordpressSync,
+            }
+          : prev
+      );
       if (activeOutputId) {
-        await updateOutputWordPressSync(user.uid, activeOutputId, sync);
+        await updateOutputPublishSync(
+          user.uid,
+          activeOutputId,
+          published.publishSync,
+          published.wordpressSync
+        );
       }
     } catch (err) {
       setErrorBanner(
-        err instanceof Error ? err.message : 'Unable to push draft to WordPress.'
+        err instanceof Error
+          ? err.message
+          : `Unable to publish to ${PLATFORM_INFO[activePublishPlatform].shortLabel}.`
       );
     }
   };
@@ -875,7 +1041,9 @@ export default function App() {
     setCompletedTasks({});
     setErrorBanner(null);
     setActiveOutputId(null);
+    setPublishSync(null);
     setWpSync(null);
+    setPublishInspection(null);
     setCombinedTotalPages(null);
     setCombinedBreakdown([]);
     setMergedDataPdfUrl((prev) => {
@@ -893,7 +1061,9 @@ export default function App() {
     setReport(record.reportData || null);
     setBlog(record.blogData || null);
     setActiveOutputId(record.id);
+    setPublishSync(record.publishSync || record.blogData?.publishSync || null);
     setWpSync(record.wordpressSync || record.blogData?.wordpressSync || null);
+    setPublishInspection(null);
     if (record.blogData) {
       setActiveTab('blog');
     } else if (record.reportData) {
@@ -1005,11 +1175,25 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setWpModalOpen(true)}
+            onClick={() => setPublishModalOpen(true)}
             className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
           >
-            <Globe className={`h-3.5 w-3.5 ${wpIntegration ? 'text-emerald-700' : 'text-slate-500'}`} />
-            <span>{wpIntegration ? 'WordPress Connected' : 'WordPress'}</span>
+            <Globe
+              className={`h-3.5 w-3.5 ${
+                publishingIntegrations[activePublishPlatform]
+                  ? 'text-emerald-700'
+                  : 'text-slate-500'
+              }`}
+            />
+            <span>
+              {publishingIntegrations[activePublishPlatform]
+                ? `${PLATFORM_INFO[activePublishPlatform].shortLabel}${
+                    globalDryRun || publishingIntegrations[activePublishPlatform]?.dryRun
+                      ? ' (Dry Run)'
+                      : ' Connected'
+                  }`
+                : 'Publishing'}
+            </span>
           </button>
 
           <button
@@ -1502,18 +1686,23 @@ export default function App() {
 
                       <div className="flex items-center justify-between gap-2 border-t border-slate-100 pt-2 text-[11px]">
                         <span className="truncate text-slate-600">
-                          {wpIntegration
-                            ? wpIntegration.autoPushDraft
-                              ? `WP auto-draft: ${wpIntegration.siteHost}`
-                              : `WP manual: ${wpIntegration.siteHost}`
-                            : 'Optional: push drafts to WordPress'}
+                          {(() => {
+                            const activeRec = publishingIntegrations[activePublishPlatform];
+                            const label = PLATFORM_INFO[activePublishPlatform].shortLabel;
+                            if (!activeRec) {
+                              return `Optional: connect ${label} / publishing API`;
+                            }
+                            return activeRec.autoPushDraft
+                              ? `${label} auto-${activeRec.defaultStatus || 'draft'}: ${activeRec.siteHost}`
+                              : `${label} ready: ${activeRec.siteHost}`;
+                          })()}
                         </span>
                         <button
                           type="button"
-                          onClick={() => setWpModalOpen(true)}
+                          onClick={() => setPublishModalOpen(true)}
                           className="shrink-0 font-medium text-blue-700 hover:underline"
                         >
-                          {wpIntegration ? 'Configure' : 'Connect'}
+                          {publishingIntegrations[activePublishPlatform] ? 'Configure' : 'Connect'}
                         </button>
                       </div>
                     </div>
@@ -1850,12 +2039,21 @@ export default function App() {
               <BlogStudioView
                 blog={blog}
                 isGenerating={runningTask === 'blog'}
-                wpIntegration={wpIntegration}
+                activePlatform={activePublishPlatform}
+                integrations={publishingIntegrations}
+                publishSync={publishSync}
                 wpSync={wpSync}
-                isPushingWp={isPushingWp}
+                isPublishing={isPublishingPost}
+                dryRun={globalDryRun}
+                simulateError={simulateErrorMode}
+                inspection={publishInspection}
+                onChangePlatform={handleSelectPublishPlatform}
+                onToggleDryRun={(enabled) => void handleToggleGlobalDryRun(enabled)}
+                onChangeSimulateError={setSimulateErrorMode}
                 onOpenRules={() => setRulesModalOpen(true)}
-                onOpenWpSettings={() => setWpModalOpen(true)}
-                onPushToWordPress={() => void handleManualPushWordPress()}
+                onOpenPublishSettings={() => setPublishModalOpen(true)}
+                onPublish={(opts) => void handleManualPublish(opts)}
+                onPreviewPayload={(opts) => void handlePreviewPayload(opts)}
               />
             )}
 
@@ -1923,12 +2121,24 @@ export default function App() {
         onClose={() => setTermsViewModalOpen(false)}
       />
 
-      <WordPressModal
-        isOpen={wpModalOpen}
+      <PublishingSettingsModal
+        isOpen={publishModalOpen}
         userId={user.uid}
-        integration={wpIntegration}
-        onClose={() => setWpModalOpen(false)}
-        onSaved={(record) => setWpIntegration(record)}
+        activePlatform={activePublishPlatform}
+        integrations={publishingIntegrations}
+        onSelectPlatform={handleSelectPublishPlatform}
+        onClose={() => setPublishModalOpen(false)}
+        onSaved={(platform, record) =>
+          setPublishingIntegrations((prev) => {
+            const next = { ...prev };
+            if (record) {
+              next[platform] = record;
+            } else {
+              delete next[platform];
+            }
+            return next;
+          })
+        }
       />
     </div>
   );

@@ -119,9 +119,11 @@ export function HistoryView({
                       {record.pdfSummary?.totalPages
                         ? ` · ${record.pdfSummary.totalPages} PDF pages`
                         : ''}
-                      {record.wordpressSync?.postId
-                        ? ` · WP Draft #${record.wordpressSync.postId}`
-                        : ''}
+                      {record.publishSync?.postId
+                        ? ` · ${record.publishSync.platform.toUpperCase()} ${record.publishSync.status}${record.publishSync.dryRun ? ' (Dry Run)' : ''} #${record.publishSync.postId}`
+                        : record.wordpressSync?.postId
+                          ? ` · WP Draft #${record.wordpressSync.postId}`
+                          : ''}
                     </p>
                   </div>
 

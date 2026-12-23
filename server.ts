@@ -29,13 +29,28 @@ import {
   validateAndNormalizeWpSiteUrl,
   verifyWordPressConnection,
 } from './server/wordpressService.ts';
+import {
+  PublishingError,
+  decryptIntegrationSecret,
+  encryptIntegrationSecret,
+  executeDryRunPublish,
+  executeLivePublish,
+  getPublisherAdapter,
+  isSupportedPlatform,
+  normalizeBlogToPublishPayload,
+  previewPublisherRequest,
+} from './server/publishers/index.ts';
 import type {
   BlogCategoryId,
   ExtractionResult,
   GeneratedBlog,
   GeneratedReport,
+  PublishingIntegrationRecord,
+  PublishingPlatformConfig,
+  PublishPostStatus,
   ReportStyle,
   SahafiunReference,
+  SimulatedErrorMode,
 } from './src/types.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -200,6 +215,18 @@ async function startServer() {
   const wpPublishLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+  const publishingConnectLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+  const publishingDispatchLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 45,
     standardHeaders: true,
     legacyHeaders: false,
   });
@@ -1023,6 +1050,340 @@ async function startServer() {
       }
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Unable to push draft to WordPress.',
+      });
+    }
+  });
+
+  // 8. Unified Multi-Platform Publishing: Verify & encrypt credentials (supports Dry Run / Sandbox save)
+  app.post('/api/publishing/connect', publishingConnectLimiter, requireFirebaseAuth, async (req: Request, res: Response) => {
+    try {
+      const uid = req.firebaseUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+
+      const body = req.body as {
+        platform?: string;
+        siteUrl?: string;
+        accountLabel?: string;
+        secret?: string;
+        config?: PublishingPlatformConfig;
+        dryRun?: boolean;
+      };
+
+      const platformRaw = String(body.platform || '').trim().toLowerCase();
+      if (!isSupportedPlatform(platformRaw)) {
+        res.status(400).json({ error: 'Unsupported publishing platform.' });
+        return;
+      }
+
+      const dryRun = Boolean(body.dryRun);
+      const rawSecret = String(body.secret || '').trim();
+      if (!dryRun && (!rawSecret || rawSecret.length > 512)) {
+        res.status(400).json({ error: 'Please enter a valid API key or credential (max 512 characters).' });
+        return;
+      }
+
+      const secretToUse =
+        rawSecret ||
+        (platformRaw === 'ghost'
+          ? 'dryrun_key_id:0123456789abcdef0123456789abcdef'
+          : 'dryrun-sandbox-token');
+
+      const adapter = getPublisherAdapter(platformRaw);
+      const normalized = await adapter.normalizeConnection({
+        platform: platformRaw,
+        siteUrl: body.siteUrl,
+        accountLabel: body.accountLabel,
+        secret: secretToUse,
+        config: body.config,
+        dryRun,
+      });
+
+      let finalAccountLabel = normalized.accountLabel;
+      let finalSiteUrl = normalized.siteUrl;
+      let finalSiteHost = normalized.siteHost;
+
+      if (!dryRun) {
+        const verified = await adapter.verifyConnection({
+          platform: platformRaw,
+          siteUrl: normalized.siteUrl,
+          siteHost: normalized.siteHost,
+          accountLabel: normalized.accountLabel,
+          secret: secretToUse,
+          config: normalized.config,
+        });
+        finalAccountLabel = verified.accountLabel;
+        finalSiteUrl = verified.siteUrl;
+        finalSiteHost = verified.siteHost;
+      }
+
+      const envelope = encryptIntegrationSecret({
+        userId: uid,
+        platform: platformRaw,
+        siteUrl: finalSiteUrl,
+        siteHost: finalSiteHost,
+        accountLabel: finalAccountLabel,
+        secret: secretToUse,
+      });
+
+      res.json({
+        verified: !dryRun,
+        dryRun,
+        accountLabel: finalAccountLabel,
+        config: normalized.config,
+        envelope,
+      });
+    } catch (err) {
+      if (err instanceof PublishingError || err instanceof WordPressError || err instanceof UnsafeUrlError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to verify publishing platform connection.',
+      });
+    }
+  });
+
+  // 9. Unified Multi-Platform Publishing: Build & inspect exact masked request payload (no external call)
+  app.post('/api/publishing/preview', publishingDispatchLimiter, requireFirebaseAuth, async (req: Request, res: Response) => {
+    try {
+      const uid = req.firebaseUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+
+      const body = req.body as {
+        platform?: string;
+        siteUrl?: string;
+        accountLabel?: string;
+        secret?: string;
+        config?: PublishingPlatformConfig;
+        integration?: Partial<PublishingIntegrationRecord>;
+        blog?: GeneratedBlog;
+        payloadOverrides?: {
+          status?: PublishPostStatus;
+          slug?: string;
+          featuredImageUrl?: string;
+        };
+      };
+
+      const platformRaw = String(body.platform || body.integration?.platform || '').trim().toLowerCase();
+      if (!isSupportedPlatform(platformRaw)) {
+        res.status(400).json({ error: 'Unsupported publishing platform.' });
+        return;
+      }
+
+      const adapter = getPublisherAdapter(platformRaw);
+      let resolvedSecret = String(body.secret || '').trim();
+      const integ = body.integration;
+
+      if (!resolvedSecret && integ && (integ.encryptedSecret || integ.encryptedPassword)) {
+        if (!integ.siteHost || !integ.iv || !integ.authTag || !integ.keyVersion) {
+          res.status(400).json({ error: 'Incomplete encrypted integration details.' });
+          return;
+        }
+        resolvedSecret = decryptIntegrationSecret({
+          userId: uid,
+          platform: platformRaw,
+          siteHost: String(integ.siteHost),
+          encryptedSecret: String(integ.encryptedSecret || integ.encryptedPassword),
+          iv: String(integ.iv),
+          authTag: String(integ.authTag),
+          keyVersion: String(integ.keyVersion),
+        });
+      }
+
+      if (!resolvedSecret) {
+        resolvedSecret =
+          platformRaw === 'ghost'
+            ? 'preview_key_id:0123456789abcdef0123456789abcdef'
+            : 'preview-sample-token-1234';
+      }
+
+      const normalized = await adapter.normalizeConnection({
+        platform: platformRaw,
+        siteUrl: body.siteUrl || integ?.siteUrl,
+        accountLabel: body.accountLabel || integ?.accountLabel || integ?.wpUsername || 'preview-user',
+        secret: resolvedSecret,
+        config: body.config || integ?.config,
+        dryRun: true,
+      });
+
+      const sampleBlog: GeneratedBlog = body.blog && body.blog.blogBodyHtml
+        ? body.blog
+        : {
+            category: 'tech_seo',
+            categoryLabel: 'Technology & AI (SEO + AEO)',
+            ruleFile: 'tech_seo.md',
+            blogTitle: 'Sample Editorial Post Preview from FolioDesk',
+            wordpressExcerpt: 'A concise 150-character editorial excerpt verifying payload formatting, headings, tags, and featured image URL before live publishing.',
+            blogBodyHtml: '<h2>Direct Answer</h2><p>This preview confirms how FolioDesk formats clean semantic HTML, Markdown, slugs, and tags for your connected publishing platform.</p><h2>Key Highlights</h2><ul><li>Verified payload structure</li><li>Masked credentials in inspector</li></ul>',
+            socialMediaPost: 'Previewing multi-platform blog publishing with FolioDesk.',
+            hashtags: ['#FolioDesk', '#Publishing', '#Workflow'],
+          };
+
+      const payload = normalizeBlogToPublishPayload(sampleBlog, body.payloadOverrides);
+      const inspection = await previewPublisherRequest(
+        {
+          platform: platformRaw,
+          siteUrl: normalized.siteUrl,
+          siteHost: normalized.siteHost,
+          accountLabel: normalized.accountLabel,
+          secret: resolvedSecret,
+          config: normalized.config || body.config || integ?.config,
+        },
+        payload
+      );
+
+      res.json({ inspection });
+    } catch (err) {
+      if (err instanceof PublishingError || err instanceof UnsafeUrlError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to generate API payload preview.',
+      });
+    }
+  });
+
+  // 10. Unified Multi-Platform Publishing: Dispatch live OR Dry Run / Sandbox simulated publish
+  app.post('/api/publishing/publish', publishingDispatchLimiter, requireFirebaseAuth, async (req: Request, res: Response) => {
+    try {
+      const uid = req.firebaseUser?.uid;
+      if (!uid) {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+
+      const body = req.body as {
+        integration?: Partial<PublishingIntegrationRecord>;
+        blog?: GeneratedBlog;
+        payloadOverrides?: {
+          status?: PublishPostStatus;
+          slug?: string;
+          featuredImageUrl?: string;
+        };
+        dryRun?: boolean;
+        simulateError?: SimulatedErrorMode;
+      };
+
+      const integ = body.integration;
+      const blog = body.blog;
+      const platformRaw = String(integ?.platform || 'wordpress').trim().toLowerCase();
+      if (!isSupportedPlatform(platformRaw)) {
+        res.status(400).json({ error: 'Unsupported publishing platform.' });
+        return;
+      }
+
+      const encryptedCiphertext = integ?.encryptedSecret || integ?.encryptedPassword;
+      if (
+        !integ ||
+        !integ.siteUrl ||
+        !integ.siteHost ||
+        !encryptedCiphertext ||
+        !integ.iv ||
+        !integ.authTag ||
+        !integ.keyVersion
+      ) {
+        res.status(400).json({ error: 'Missing encrypted publishing integration credentials.' });
+        return;
+      }
+
+      if (!blog || !blog.blogBodyHtml) {
+        res.status(400).json({ error: 'Generated blog content is required before publishing.' });
+        return;
+      }
+
+      const adapter = getPublisherAdapter(platformRaw);
+      const isDryRun = typeof body.dryRun === 'boolean' ? body.dryRun : Boolean(integ.dryRun);
+      const secret = decryptIntegrationSecret({
+        userId: uid,
+        platform: platformRaw,
+        siteHost: String(integ.siteHost),
+        encryptedSecret: String(encryptedCiphertext),
+        iv: String(integ.iv),
+        authTag: String(integ.authTag),
+        keyVersion: String(integ.keyVersion),
+      });
+
+      const normalized = await adapter.normalizeConnection({
+        platform: platformRaw,
+        siteUrl: integ.siteUrl,
+        accountLabel: integ.accountLabel || integ.wpUsername,
+        secret,
+        config: integ.config,
+        dryRun: isDryRun,
+      });
+
+      if (normalized.siteHost.toLowerCase() !== String(integ.siteHost).toLowerCase()) {
+        res.status(400).json({ error: 'Integration host mismatch detected.' });
+        return;
+      }
+
+      const payload = normalizeBlogToPublishPayload(blog, {
+        status: body.payloadOverrides?.status || integ.defaultStatus || 'draft',
+        slug: body.payloadOverrides?.slug,
+        featuredImageUrl: body.payloadOverrides?.featuredImageUrl,
+      });
+
+      const ctx = {
+        platform: platformRaw,
+        siteUrl: normalized.siteUrl,
+        siteHost: normalized.siteHost,
+        accountLabel: normalized.accountLabel,
+        secret,
+        config: normalized.config || integ.config,
+        integration: integ,
+      };
+
+      const simulateError: SimulatedErrorMode =
+        body.simulateError === '401' || body.simulateError === '422' || body.simulateError === '429'
+          ? body.simulateError
+          : 'none';
+
+      const result = isDryRun
+        ? await executeDryRunPublish(ctx, payload, simulateError)
+        : await executeLivePublish(ctx, payload, blog);
+
+      const legacyWpSync =
+        platformRaw === 'wordpress' && !isDryRun
+          ? {
+              postId: Number(result.sync.postId) || 0,
+              editUrl: result.sync.editUrl || result.sync.externalUrl,
+              previewUrl: result.sync.externalUrl,
+              siteUrl: result.sync.siteUrl,
+              status: 'draft' as const,
+              tagCount: result.sync.tagCount,
+              metaApplied: Boolean(result.sync.metaApplied),
+              warning: result.sync.warning,
+              syncedAtMs: result.sync.syncedAtMs,
+            }
+          : undefined;
+
+      res.json({
+        publishSync: result.sync,
+        wordpressSync: legacyWpSync,
+        inspection: result.inspection,
+      });
+    } catch (err) {
+      if (err instanceof PublishingError) {
+        res.status(err.status).json({
+          error: err.message,
+          inspection: err.inspection,
+          responseBody: err.responseBody,
+        });
+        return;
+      }
+      if (err instanceof WordPressError || err instanceof UnsafeUrlError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to publish blog article.',
       });
     }
   });
