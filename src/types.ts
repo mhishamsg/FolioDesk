@@ -84,6 +84,7 @@ export interface SahafiunReference {
   snippet?: string;
   category?: string;
   source?: 'local-index' | 'live-site';
+  siteHost?: string;
   linkedInArticle: boolean;
 }
 
@@ -126,6 +127,8 @@ export interface GeneratedBlog {
   sahafiunSearchPerformed?: boolean;
   localIndexCount?: number;
   usedLiveSiteFallback?: boolean;
+  crossLinkSourceLabel?: string;
+  checkedLiveSites?: string[];
   relatedArticles?: SahafiunReference[];
   wordpressSync?: WordPressSyncMeta;
 }

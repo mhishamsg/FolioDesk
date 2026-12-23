@@ -20,6 +20,7 @@ import {
   type SahafiunCandidate,
   type SahafiunSearchOutcome,
 } from './server/sahafiunSearch.ts';
+import { UnsafeUrlError, validatePublicHttpsUrl } from './server/urlSafety.ts';
 import {
   WordPressError,
   decryptApplicationPassword,
@@ -605,7 +606,10 @@ async function startServer() {
     '/api/tasks/blog',
     blogLimiter,
     requireFirebaseAuth,
-    upload.array('files', MAX_FILES_PER_RUN),
+    upload.fields([
+      { name: 'files', maxCount: MAX_FILES_PER_RUN },
+      { name: 'crossLinkFile', maxCount: 1 },
+    ]),
     async (req: Request, res: Response) => {
     try {
       if (!process.env.GEMINI_API_KEY) {
@@ -615,7 +619,12 @@ async function startServer() {
         return;
       }
 
-      const files = (req.files as Express.Multer.File[]) || [];
+      const uploadedMap = (req.files as {
+        files?: Express.Multer.File[];
+        crossLinkFile?: Express.Multer.File[];
+      }) || {};
+      const files = uploadedMap.files || [];
+      const crossLinkUpload = uploadedMap.crossLinkFile?.[0] || null;
       if (files.length === 0) {
         res.status(400).json({ error: 'Please upload source material to generate a blog article.' });
         return;
@@ -626,8 +635,32 @@ async function startServer() {
       const extraInstructions = String(req.body.extraInstructions || '').trim();
       const extractionContext = String(req.body.extractionContext || '').trim().slice(0, 10000);
       const searchSahafiun = req.body.searchSahafiun !== 'false';
+      const useBuiltInIndex = req.body.useBuiltInIndex !== 'false';
       const checkLiveSite = req.body.checkLiveSite === 'true';
+      const checkCustomLiveSite = req.body.checkCustomLiveSite === 'true';
+      const rawCustomLiveSiteUrl = String(req.body.customLiveSiteUrl || '').trim();
       const ruleSet = getBlogRuleById(category);
+
+      let validatedCustomLiveSiteUrl: string | undefined;
+      if (searchSahafiun && checkCustomLiveSite) {
+        if (!rawCustomLiveSiteUrl) {
+          res.status(400).json({ error: 'Please enter the additional live site URL to check.' });
+          return;
+        }
+        try {
+          const validated = await validatePublicHttpsUrl(
+            rawCustomLiveSiteUrl,
+            'Additional live site URL'
+          );
+          validatedCustomLiveSiteUrl = validated.origin;
+        } catch (urlErr) {
+          if (urlErr instanceof UnsafeUrlError) {
+            res.status(urlErr.status).json({ error: urlErr.message });
+            return;
+          }
+          throw urlErr;
+        }
+      }
 
       const isTechSeo = category === 'tech_seo';
 
@@ -646,6 +679,8 @@ async function startServer() {
         localIndexCount: 0,
         localMatchCount: 0,
         usedLiveSiteFallback: false,
+        indexSourceLabel: 'None',
+        checkedLiveSites: [],
       };
       let sahafiunCandidates: SahafiunCandidate[] = [];
       if (searchSahafiun) {
@@ -656,6 +691,14 @@ async function startServer() {
           headlineOrTopic,
           {
             checkLiveSite,
+            useBuiltInIndex,
+            customIndexFile: crossLinkUpload
+              ? {
+                  buffer: crossLinkUpload.buffer,
+                  originalname: crossLinkUpload.originalname,
+                }
+              : null,
+            customLiveSiteUrl: validatedCustomLiveSiteUrl,
             contextHintText: extractionContext,
             fileNames: files.map((f) => f.originalname),
           }
@@ -666,26 +709,26 @@ async function startServer() {
       const candidateContext =
         sahafiunCandidates.length > 0
           ? [
-              'VERIFIED SAHAFIUN.COM ARTICLES (ACROSS ALL CATEGORIES):',
+              'VERIFIED RELATED ARTICLES AVAILABLE FOR CROSS-LINKING:',
               ...sahafiunCandidates.map(
                 (c, idx) =>
                   `${idx + 1}. Title: "${c.title}" | URL: ${c.url}${c.category ? ` | Category: ${c.category}` : ''}${c.snippet ? ` | Summary: ${c.snippet}` : ''}`
               ),
               '',
               'CROSS-LINKING REQUIREMENT:',
-              '- Check the verified sahafiun.com articles above across ALL categories (even if an article belongs to a different category than the current blog post).',
+              '- Check the verified articles above across all listed categories and domains.',
               '- If one or more articles are genuinely relevant or topically connected to the source material, naturally hyperlink them inside <p> tags in blogBodyHtml using clean anchor tags: <a href="EXACT_URL" target="_blank" rel="noopener noreferrer">descriptive anchor text</a>.',
               '- NEVER invent, alter, or guess any URL; only use exact URLs from the verified list above.',
               '- Do not invent extra claims from the linked articles beyond brief natural editorial anchor phrasing (for example, "as previously covered in our look at ...").',
               '- If none of the articles above are genuinely relevant, do not force any link.',
               isTechSeo
                 ? ''
-                : '- In the Verification section, explicitly list any hyperlinked sahafiun.com articles included as editorial cross-links.',
+                : '- In the Verification section, explicitly list any hyperlinked external/cross-linked articles included as editorial links.',
             ]
               .filter(Boolean)
               .join('\n')
           : searchSahafiun
-            ? 'No verified matching articles were retrieved from sahafiun.com for this topic. Do not invent or include any sahafiun.com links.'
+            ? 'No verified matching cross-link articles were retrieved for this topic. Do not invent or include external cross-links.'
             : '';
 
       const promptLines = [
@@ -804,6 +847,7 @@ async function startServer() {
           snippet: c.snippet || undefined,
           category: c.category,
           source: c.source,
+          siteHost: c.siteHost,
           linkedInArticle: isLinked,
         };
       });
@@ -837,6 +881,8 @@ async function startServer() {
         sahafiunSearchPerformed: searchSahafiun,
         localIndexCount: sahafiunOutcome.localIndexCount,
         usedLiveSiteFallback: sahafiunOutcome.usedLiveSiteFallback,
+        crossLinkSourceLabel: sahafiunOutcome.indexSourceLabel,
+        checkedLiveSites: sahafiunOutcome.checkedLiveSites,
         relatedArticles: sortedRelated,
       };
 

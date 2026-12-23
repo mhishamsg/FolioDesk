@@ -1,7 +1,6 @@
 import crypto from 'crypto';
-import dns from 'dns/promises';
-import net from 'net';
 import type { GeneratedBlog, WordPressSyncMeta } from '../src/types.ts';
+import { UnsafeUrlError, validatePublicHttpsUrl } from './urlSafety.ts';
 
 const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32);
 
@@ -47,133 +46,31 @@ export class WordPressError extends Error {
   }
 }
 
-function isBlockedIpv4(ip: string): boolean {
-  const parts = ip.split('.').map((n) => Number(n));
-  if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
-    return true;
-  }
-  const [a, b] = parts;
-  if (a === 0) return true; // 0.0.0.0/8
-  if (a === 10) return true; // 10.0.0.0/8
-  if (a === 127) return true; // 127.0.0.0/8 loopback
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
-  if (a >= 224) return true; // multicast / reserved
-  return false;
-}
-
-function isBlockedIp(ip: string): boolean {
-  const normalized = ip.toLowerCase().trim();
-  if (net.isIPv4(normalized)) {
-    return isBlockedIpv4(normalized);
-  }
-  if (net.isIPv6(normalized)) {
-    if (normalized === '::1' || normalized === '::') return true;
-    if (normalized.startsWith('::ffff:')) {
-      return isBlockedIpv4(normalized.slice('::ffff:'.length));
-    }
-    if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true; // ULA fc00::/7
-    if (normalized.startsWith('fe80:')) return true; // link-local fe80::/10
-    return false;
-  }
-  return true;
-}
-
 export async function validateAndNormalizeWpSiteUrl(rawUrl: string): Promise<{
   siteUrl: string;
   siteHost: string;
 }> {
-  let candidate = (rawUrl || '').trim();
-  if (!candidate) {
-    throw new WordPressError('Please enter your WordPress Site URL (for example, https://example.com).', 400);
-  }
-  if (!/^https?:\/\//i.test(candidate)) {
-    candidate = `https://${candidate}`;
-  }
-
-  let parsed: URL;
   try {
-    parsed = new URL(candidate);
-  } catch {
-    throw new WordPressError('Invalid WordPress Site URL format.', 400);
-  }
-
-  if (parsed.protocol !== 'https:') {
-    throw new WordPressError('WordPress Site URL must use HTTPS (Application Passwords require HTTPS).', 400);
-  }
-  if (parsed.username || parsed.password) {
-    throw new WordPressError('Do not embed credentials inside the Site URL.', 400);
-  }
-
-  const host = parsed.hostname.toLowerCase();
-  if (
-    !host ||
-    host === 'localhost' ||
-    host.endsWith('.localhost') ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal')
-  ) {
-    throw new WordPressError('Local or internal WordPress hostnames are not permitted.', 400);
-  }
-
-  if (net.isIP(host)) {
-    if (isBlockedIp(host)) {
-      throw new WordPressError('Private or reserved IP addresses are not permitted.', 400);
+    const validated = await validatePublicHttpsUrl(rawUrl, 'WordPress Site URL');
+    const cleanPath = validated.pathname.replace(/\/wp-json(?:\/wp\/v2)?$/i, '');
+    const siteUrl = `${validated.origin}${cleanPath}`.slice(0, 256);
+    return { siteUrl, siteHost: validated.host };
+  } catch (err) {
+    if (err instanceof UnsafeUrlError) {
+      throw new WordPressError(err.message, err.status);
     }
-  } else {
-    try {
-      const addresses = await dns.lookup(host, { all: true, verbatim: true });
-      if (!addresses || addresses.length === 0) {
-        throw new WordPressError(`Could not resolve WordPress host "${host}".`, 400);
-      }
-      for (const addr of addresses) {
-        if (isBlockedIp(addr.address)) {
-          throw new WordPressError('WordPress host resolves to a restricted network address.', 400);
-        }
-      }
-    } catch (err) {
-      if (err instanceof WordPressError) throw err;
-      throw new WordPressError(`Unable to verify DNS resolution for "${host}".`, 400);
-    }
+    throw err;
   }
-
-  let pathname = parsed.pathname.replace(/\/+$/, '');
-  pathname = pathname.replace(/\/wp-json(?:\/wp\/v2)?$/i, '');
-  const siteUrl = `${parsed.origin}${pathname}`.slice(0, 256);
-
-  return { siteUrl, siteHost: host };
-}
-
-function getAllowedWordPressOrigin(): string {
-  const configured = (process.env.WORDPRESS_URL || '').trim();
-  if (!configured) {
-    throw new WordPressError(
-      'WORDPRESS_URL is not configured on the server. Add your allowed WordPress site URL in Settings > Secrets.',
-      503
-    );
-  }
-  let parsedEnv: URL;
-  try {
-    parsedEnv = new URL(configured);
-  } catch {
-    throw new WordPressError('WORDPRESS_URL server configuration is not a valid URL.', 500);
-  }
-  if (parsedEnv.protocol !== 'https:') {
-    throw new WordPressError('WORDPRESS_URL must use HTTPS.', 500);
-  }
-  return parsedEnv.origin;
 }
 
 async function safeWordPressFetch(
   targetUrl: string,
-  _expectedOrigin: string,
+  expectedSiteUrl: string,
   init: RequestInit
 ): Promise<globalThis.Response> {
-  const allowedOrigin = getAllowedWordPressOrigin();
-  // Reject private/loopback/link-local/reserved hosts before issuing outbound requests
-  await validateAndNormalizeWpSiteUrl(allowedOrigin);
+  // Re-validate the user's connected WordPress site origin & DNS against private/loopback/link-local ranges
+  const verifiedSite = await validateAndNormalizeWpSiteUrl(expectedSiteUrl);
+  let allowedOrigin = new URL(verifiedSite.siteUrl).origin;
 
   let currentUrl = targetUrl;
 
@@ -207,9 +104,13 @@ async function safeWordPressFetch(
         throw new WordPressError('WordPress returned an incomplete redirect response.', 502);
       }
       const nextUrl = new URL(location, safeTarget);
-      if (nextUrl.protocol !== 'https:' || nextUrl.origin !== allowedOrigin) {
+      const cleanHost = (h: string) => h.toLowerCase().replace(/^www\./, '');
+      const origHost = new URL(allowedOrigin).hostname;
+      if (nextUrl.protocol !== 'https:' || cleanHost(nextUrl.hostname) !== cleanHost(origHost)) {
         throw new WordPressError('WordPress redirected to an untrusted external host.', 400);
       }
+      const redirectedSite = await validateAndNormalizeWpSiteUrl(nextUrl.origin);
+      allowedOrigin = new URL(redirectedSite.siteUrl).origin;
       currentUrl = nextUrl.toString();
       continue;
     }

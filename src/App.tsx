@@ -116,6 +116,7 @@ const TASK_LABELS: Record<TaskId, string> = {
 
 export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const crossLinkFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
   const [files, setFiles] = useState<UploadedFileMeta[]>([]);
@@ -142,7 +143,11 @@ export default function App() {
   const [blogHeadline, setBlogHeadline] = useState('');
   const [blogNotes, setBlogNotes] = useState('');
   const [searchSahafiun, setSearchSahafiun] = useState(true);
+  const [useBuiltInIndex, setUseBuiltInIndex] = useState(true);
+  const [crossLinkFile, setCrossLinkFile] = useState<File | null>(null);
   const [checkLiveSite, setCheckLiveSite] = useState(false);
+  const [checkCustomLiveSite, setCheckCustomLiveSite] = useState(false);
+  const [customLiveSiteUrl, setCustomLiveSiteUrl] = useState('');
   const [sahafiunIndexCount, setSahafiunIndexCount] = useState<number | null>(null);
   const [rulesModalOpen, setRulesModalOpen] = useState(false);
 
@@ -675,7 +680,15 @@ export default function App() {
     formData.append('headlineOrTopic', blogHeadline);
     formData.append('extraInstructions', blogNotes);
     formData.append('searchSahafiun', String(searchSahafiun));
+    formData.append('useBuiltInIndex', String(useBuiltInIndex && !crossLinkFile));
+    if (crossLinkFile) {
+      formData.append('crossLinkFile', crossLinkFile);
+    }
     formData.append('checkLiveSite', String(checkLiveSite));
+    formData.append('checkCustomLiveSite', String(checkCustomLiveSite));
+    if (checkCustomLiveSite && customLiveSiteUrl.trim()) {
+      formData.append('customLiveSiteUrl', customLiveSiteUrl.trim());
+    }
     const extractionContext = serializeExtractionContext(sourceExtraction);
     if (extractionContext) {
       formData.append('extractionContext', extractionContext);
@@ -706,6 +719,13 @@ export default function App() {
     const selectedTasks = (Object.keys(tasks) as TaskId[]).filter((id) => tasks[id]);
     if (selectedTasks.length === 0) {
       setErrorBanner('Please check at least one task in the "Things to Do" checklist.');
+      return;
+    }
+
+    if (tasks.blog && searchSahafiun && checkCustomLiveSite && !customLiveSiteUrl.trim()) {
+      setErrorBanner(
+        'Please enter a live site URL for cross-linking, or uncheck "Check another live site".'
+      );
       return;
     }
 
@@ -1354,32 +1374,129 @@ export default function App() {
                         className="w-full rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
                       />
 
-                      <div className="space-y-1.5 pt-0.5">
-                        <label className="flex items-start gap-2 text-[11px] text-slate-600 cursor-pointer">
+                      <div className="space-y-2 pt-0.5">
+                        <label className="flex items-start gap-2 text-[11px] font-medium text-slate-700 cursor-pointer">
                           <input
                             type="checkbox"
                             checked={searchSahafiun}
                             onChange={(e) => setSearchSahafiun(e.target.checked)}
                             className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
                           />
-                          <span>
-                            Cross-link related Sahafiun.com articles
-                            {sahafiunIndexCount !== null && sahafiunIndexCount > 0
-                              ? ` (${sahafiunIndexCount} indexed via llms-full.txt first)`
-                              : ''}
-                          </span>
+                          <span>Cross-link related articles</span>
                         </label>
 
                         {searchSahafiun && (
-                          <label className="ml-5 flex items-start gap-2 text-[11px] text-slate-500 cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={checkLiveSite}
-                              onChange={(e) => setCheckLiveSite(e.target.checked)}
-                              className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
-                            />
-                            <span>Always also check live sahafiun.com for newer posts</span>
-                          </label>
+                          <div className="ml-5 space-y-2 border-l border-slate-200 pl-2.5">
+                            {/* Source-file upload option for cross-link article index */}
+                            <div className="space-y-1.5">
+                              <input
+                                ref={crossLinkFileInputRef}
+                                type="file"
+                                accept=".txt,.md,.csv,.json,.xml"
+                                onChange={(e) => {
+                                  const picked = e.target.files?.[0] || null;
+                                  e.target.value = '';
+                                  if (!picked) return;
+                                  if (picked.size > 5 * 1024 * 1024) {
+                                    setErrorBanner('Cross-link source file cannot exceed 5 MB.');
+                                    return;
+                                  }
+                                  setErrorBanner(null);
+                                  setCrossLinkFile(picked);
+                                  setUseBuiltInIndex(false);
+                                }}
+                                className="hidden"
+                              />
+
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <span className="text-[11px] text-slate-500">
+                                  Source index file (.txt, .md, .csv, .json, .xml)
+                                </span>
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => crossLinkFileInputRef.current?.click()}
+                                    className="text-[11px] font-medium text-blue-700 hover:underline whitespace-nowrap"
+                                  >
+                                    {crossLinkFile ? 'Replace file' : 'Upload source file'}
+                                  </button>
+                                  {crossLinkFile && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setCrossLinkFile(null);
+                                      }}
+                                      className="text-[11px] font-medium text-slate-500 hover:text-red-700 whitespace-nowrap"
+                                    >
+                                      Remove
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+
+                              {crossLinkFile ? (
+                                <p className="truncate rounded border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] text-slate-700">
+                                  Custom: {crossLinkFile.name} ({(crossLinkFile.size / 1024).toFixed(1)} KB)
+                                </p>
+                              ) : (
+                                <label className="flex items-start gap-2 text-[11px] text-slate-500 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={useBuiltInIndex}
+                                    onChange={(e) => setUseBuiltInIndex(e.target.checked)}
+                                    className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
+                                  />
+                                  <span>
+                                    Use built-in index
+                                    {sahafiunIndexCount !== null && sahafiunIndexCount > 0
+                                      ? ` (${sahafiunIndexCount} articles)`
+                                      : ''}
+                                  </span>
+                                </label>
+                              )}
+                            </div>
+
+                            {/* Live sahafiun.com checkbox */}
+                            <label className="flex items-start gap-2 text-[11px] text-slate-500 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={checkLiveSite}
+                                onChange={(e) => setCheckLiveSite(e.target.checked)}
+                                className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
+                              />
+                              <span>Also check live sahafiun.com for newer posts</span>
+                            </label>
+
+                            {/* Additional open live site checkbox + URL input */}
+                            <div className="space-y-1.5">
+                              <label className="flex items-start gap-2 text-[11px] text-slate-500 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={checkCustomLiveSite}
+                                  onChange={(e) => {
+                                    const checked = e.target.checked;
+                                    setCheckCustomLiveSite(checked);
+                                    if (checked && !crossLinkFile) {
+                                      setUseBuiltInIndex(false);
+                                    }
+                                  }}
+                                  className="mt-0.5 h-3.5 w-3.5 rounded border-slate-300 text-blue-700"
+                                />
+                                <span>Check another live site</span>
+                              </label>
+
+                              {checkCustomLiveSite && (
+                                <input
+                                  type="url"
+                                  value={customLiveSiteUrl}
+                                  onChange={(e) => setCustomLiveSiteUrl(e.target.value)}
+                                  placeholder="https://example.com"
+                                  aria-label="Additional live site URL"
+                                  className="ml-5 w-[calc(100%-1.25rem)] rounded border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+                                />
+                              )}
+                            </div>
+                          </div>
                         )}
                       </div>
 

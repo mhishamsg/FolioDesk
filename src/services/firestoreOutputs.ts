@@ -164,12 +164,19 @@ function compactBlog(blog: GeneratedBlog): GeneratedBlog {
     sahafiunSearchPerformed: Boolean(blog.sahafiunSearchPerformed),
     localIndexCount: blog.localIndexCount,
     usedLiveSiteFallback: blog.usedLiveSiteFallback,
+    crossLinkSourceLabel: blog.crossLinkSourceLabel
+      ? truncateText(blog.crossLinkSourceLabel, 140)
+      : undefined,
+    checkedLiveSites: blog.checkedLiveSites
+      ? blog.checkedLiveSites.slice(0, 5).map((h) => truncateText(h, 120))
+      : undefined,
     relatedArticles: (blog.relatedArticles || []).slice(0, 15).map((r) => ({
       title: truncateText(r.title, 240),
       url: truncateText(r.url, 500),
       snippet: r.snippet ? truncateText(r.snippet, 300) : undefined,
       category: r.category ? truncateText(r.category, 80) : undefined,
       source: r.source,
+      siteHost: r.siteHost ? truncateText(r.siteHost, 120) : undefined,
       linkedInArticle: Boolean(r.linkedInArticle),
     })),
     wordpressSync: blog.wordpressSync ? compactWordPressSync(blog.wordpressSync) : undefined,

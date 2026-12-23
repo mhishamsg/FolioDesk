@@ -135,7 +135,7 @@ export function BlogStudioView({
                 {' '}
                 ·{' '}
                 <span className="tabular-nums">
-                  {linkedCount} Sahafiun.com article{linkedCount === 1 ? '' : 's'} linked
+                  {linkedCount} related article{linkedCount === 1 ? '' : 's'} linked
                 </span>
               </>
             )}
@@ -417,29 +417,33 @@ export function BlogStudioView({
         )}
       </div>
 
-      {/* Sahafiun.com Related Articles Panel */}
+      {/* Related Articles Cross-Link Panel */}
       {blog.sahafiunSearchPerformed && (
         <section className="rounded-lg border border-slate-200 bg-white p-5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
             <div className="flex items-center gap-2">
               <Link2 className="h-4 w-4 text-slate-500" />
               <h3 className="text-xs font-semibold text-slate-900">
-                Sahafiun.com Cross-Category Article Search
+                Related Articles Cross-Link Search
               </h3>
             </div>
             <span className="text-xs text-slate-500 tabular-nums">
               {linkedCount} hyperlinked in body · {(blog.relatedArticles || []).length} checked
               {typeof blog.localIndexCount === 'number' && blog.localIndexCount > 0
-                ? ` · ${blog.localIndexCount} indexed locally`
+                ? ` · ${blog.localIndexCount} indexed (${blog.crossLinkSourceLabel || 'source index'})`
                 : ''}
-              {blog.usedLiveSiteFallback ? ' · Live site checked' : ' · Local index only'}
+              {blog.checkedLiveSites && blog.checkedLiveSites.length > 0
+                ? ` · Live: ${blog.checkedLiveSites.join(', ')}`
+                : blog.usedLiveSiteFallback
+                  ? ' · Live site checked'
+                  : ''}
             </span>
           </div>
 
           {!blog.relatedArticles || blog.relatedArticles.length === 0 ? (
             <p className="text-xs text-slate-500">
-              Searched the local llms-full.txt archive and sahafiun.com across all categories; no
-              closely matching articles were found for this source material.
+              Searched the selected cross-link sources; no closely matching articles were found for
+              this source material.
             </p>
           ) : (
             <ul className="divide-y divide-slate-100">
@@ -464,7 +468,12 @@ export function BlogStudioView({
                       )}
                       {article.source && (
                         <span className="text-[11px] text-slate-400">
-                          · {article.source === 'local-index' ? 'llms-full.txt index' : 'Live sahafiun.com'}
+                          ·{' '}
+                          {article.source === 'local-index'
+                            ? blog.crossLinkSourceLabel || 'Source index'
+                            : article.siteHost
+                              ? `Live: ${article.siteHost}`
+                              : 'Live site'}
                         </span>
                       )}
                     </div>

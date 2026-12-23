@@ -2,8 +2,10 @@ import type { GoogleGenAI } from '@google/genai';
 import {
   extractLocalSearchTerms,
   getSahafiunIndexStats,
+  searchCustomCrossLinkBuffer,
   searchLocalSahafiunIndex,
 } from './sahafiunIndex.ts';
+import { validatePublicHttpsUrl } from './urlSafety.ts';
 
 export interface SahafiunCandidate {
   title: string;
@@ -11,6 +13,7 @@ export interface SahafiunCandidate {
   snippet: string;
   category?: string;
   source: 'local-index' | 'live-site';
+  siteHost?: string;
 }
 
 export interface SahafiunSearchOutcome {
@@ -18,6 +21,8 @@ export interface SahafiunSearchOutcome {
   localIndexCount: number;
   localMatchCount: number;
   usedLiveSiteFallback: boolean;
+  indexSourceLabel: string;
+  checkedLiveSites: string[];
 }
 
 type ContentBlock =
@@ -59,11 +64,18 @@ function decodeHtmlEntities(input: string): string {
     .trim();
 }
 
-function normalizeSahafiunUrl(rawUrl: string): string | null {
+function cleanHostname(hostname: string): string {
+  return hostname.toLowerCase().replace(/^www\./, '');
+}
+
+function normalizeLiveSiteUrl(rawUrl: string, targetOrigin: string): string | null {
   try {
     const parsed = new URL(rawUrl);
-    const host = parsed.hostname.toLowerCase();
-    if (host !== 'sahafiun.com' && host !== 'www.sahafiun.com') {
+    const expected = new URL(targetOrigin);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    if (cleanHostname(parsed.hostname) !== cleanHostname(expected.hostname)) {
       return null;
     }
     const p = parsed.pathname.replace(/\/+$/, '');
@@ -78,13 +90,13 @@ function normalizeSahafiunUrl(rawUrl: string): string | null {
     ) {
       return null;
     }
-    return `https://sahafiun.com${p}/`;
+    return `${expected.origin}${p}/`;
   } catch {
     return null;
   }
 }
 
-async function resolveRedirectUrl(url: string): Promise<string> {
+async function resolveRedirectUrl(url: string, targetHost: string): Promise<string> {
   let parsed: URL | null = null;
   try {
     parsed = new URL(url);
@@ -92,17 +104,20 @@ async function resolveRedirectUrl(url: string): Promise<string> {
     parsed = null;
   }
   const host = parsed?.hostname.toLowerCase() ?? '';
-  const isSahafiun = host === 'sahafiun.com' || host.endsWith('.sahafiun.com');
+  const cleanTarget = cleanHostname(targetHost);
+  const isTargetHost =
+    cleanHostname(host) === cleanTarget || host.endsWith(`.${cleanTarget}`);
   const isVertex =
     host === 'vertexaisearch.cloud.google.com' ||
     host.endsWith('.vertexaisearch.cloud.google.com');
-  if (isSahafiun && !isVertex) {
+  if (isTargetHost && !isVertex) {
     return url;
   }
-  if (!parsed || (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')) {
+  if (!parsed || parsed.protocol !== 'https:' || !isVertex) {
     return url;
   }
   try {
+    await validatePublicHttpsUrl(parsed.toString(), 'Grounding redirect URL');
     const resp = await fetch(parsed.toString(), {
       method: 'GET',
       redirect: 'follow',
@@ -126,16 +141,21 @@ interface WpPostRaw {
   };
 }
 
-async function fetchWordPressPosts(searchQuery?: string): Promise<SahafiunCandidate[]> {
+async function fetchWordPressPostsForOrigin(
+  siteOrigin: string,
+  searchQuery?: string
+): Promise<SahafiunCandidate[]> {
   try {
-    const url = new URL('https://sahafiun.com/wp-json/wp/v2/posts');
-    url.searchParams.set('per_page', searchQuery ? '10' : '18');
-    url.searchParams.set('_embed', '1');
+    const validated = await validatePublicHttpsUrl(siteOrigin, 'Live site URL');
+    const base = new URL(validated.origin);
+    const endpoint = new URL('/wp-json/wp/v2/posts', base);
+    endpoint.searchParams.set('per_page', searchQuery ? '10' : '15');
+    endpoint.searchParams.set('_embed', '1');
     if (searchQuery) {
-      url.searchParams.set('search', searchQuery);
+      endpoint.searchParams.set('search', searchQuery);
     }
 
-    const res = await fetch(url.toString(), {
+    const res = await fetch(endpoint.toString(), {
       signal: AbortSignal.timeout(3000),
       headers: {
         Accept: 'application/json',
@@ -149,7 +169,7 @@ async function fetchWordPressPosts(searchQuery?: string): Promise<SahafiunCandid
 
     const results: SahafiunCandidate[] = [];
     for (const post of data) {
-      const normalized = post.link ? normalizeSahafiunUrl(post.link) : null;
+      const normalized = post.link ? normalizeLiveSiteUrl(post.link, base.origin) : null;
       if (!normalized) continue;
       const title = decodeHtmlEntities(post.title?.rendered || '');
       const snippet = decodeHtmlEntities(post.excerpt?.rendered || '');
@@ -171,6 +191,7 @@ async function fetchWordPressPosts(searchQuery?: string): Promise<SahafiunCandid
           snippet: snippet.slice(0, 260),
           category: categoryName,
           source: 'live-site',
+          siteHost: validated.host,
         });
       }
     }
@@ -180,41 +201,53 @@ async function fetchWordPressPosts(searchQuery?: string): Promise<SahafiunCandid
   }
 }
 
-async function fetchSahafiunRssFeed(): Promise<SahafiunCandidate[]> {
+async function fetchRssFeedForOrigin(siteOrigin: string): Promise<SahafiunCandidate[]> {
   try {
-    const res = await fetch('https://sahafiun.com/feed/', {
-      signal: AbortSignal.timeout(3000),
-      headers: {
-        Accept: 'application/rss+xml, application/xml, text/xml',
-        'User-Agent': 'FolioDesk/1.0',
-      },
-    });
-    if (!res.ok) return [];
-    const xml = await res.text();
-    const itemMatches = xml.match(/<item>([\s\S]*?)<\/item>/gi) || [];
-    const results: SahafiunCandidate[] = [];
+    const validated = await validatePublicHttpsUrl(siteOrigin, 'Live site RSS URL');
+    const base = new URL(validated.origin);
+    const feedPaths = ['/feed/', '/rss.xml'];
 
-    for (const itemXml of itemMatches.slice(0, 20)) {
-      const titleMatch = itemXml.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
-      const linkMatch = itemXml.match(/<link>([\s\S]*?)<\/link>/i);
-      const descMatch = itemXml.match(
-        /<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/i
-      );
-      const catMatch = itemXml.match(/<category>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/category>/i);
+    for (const feedPath of feedPaths) {
+      const feedUrl = new URL(feedPath, base);
+      const res = await fetch(feedUrl.toString(), {
+        signal: AbortSignal.timeout(3000),
+        headers: {
+          Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml',
+          'User-Agent': 'FolioDesk/1.0',
+        },
+      });
+      if (!res.ok) continue;
+      const xml = await res.text();
+      const itemMatches = xml.match(/<item>([\s\S]*?)<\/item>/gi) || [];
+      if (itemMatches.length === 0) continue;
 
-      const normalized = linkMatch?.[1] ? normalizeSahafiunUrl(linkMatch[1].trim()) : null;
-      const title = decodeHtmlEntities(titleMatch?.[1] || '');
-      if (normalized && title) {
-        results.push({
-          title,
-          url: normalized,
-          snippet: decodeHtmlEntities(descMatch?.[1] || '').slice(0, 260),
-          category: catMatch?.[1] ? decodeHtmlEntities(catMatch[1]) : undefined,
-          source: 'live-site',
-        });
+      const results: SahafiunCandidate[] = [];
+      for (const itemXml of itemMatches.slice(0, 20)) {
+        const titleMatch = itemXml.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
+        const linkMatch = itemXml.match(/<link>([\s\S]*?)<\/link>/i);
+        const descMatch = itemXml.match(
+          /<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>/i
+        );
+        const catMatch = itemXml.match(/<category>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/category>/i);
+
+        const normalized = linkMatch?.[1]
+          ? normalizeLiveSiteUrl(linkMatch[1].trim(), base.origin)
+          : null;
+        const title = decodeHtmlEntities(titleMatch?.[1] || '');
+        if (normalized && title) {
+          results.push({
+            title,
+            url: normalized,
+            snippet: decodeHtmlEntities(descMatch?.[1] || '').slice(0, 260),
+            category: catMatch?.[1] ? decodeHtmlEntities(catMatch[1]) : undefined,
+            source: 'live-site',
+            siteHost: validated.host,
+          });
+        }
       }
+      if (results.length > 0) return results;
     }
-    return results;
+    return [];
   } catch {
     return [];
   }
@@ -238,13 +271,16 @@ function withTimeout<T>(promise: Promise<T>, ms: number, fallbackValue: T): Prom
 async function searchViaGeminiGrounding(
   ai: GoogleGenAI,
   modelId: string,
-  queries: string[]
+  queries: string[],
+  siteOrigin: string
 ): Promise<SahafiunCandidate[]> {
   try {
+    const parsedOrigin = new URL(siteOrigin);
+    const targetHost = cleanHostname(parsedOrigin.hostname);
     const queryList = queries.slice(0, 4).join(' | ');
     const prompt = [
-      `Search site:sahafiun.com for published articles across ANY category (Food, Islamic Lifestyle, Faith, Community, Lifestyle, Travel, Technology, Culture, Reviews) that relate to any of these topics or keywords: ${queryList}.`,
-      'List the most relevant sahafiun.com articles you find with their titles and brief summaries.',
+      `Search site:${targetHost} for published articles across ANY category that relate to any of these topics or keywords: ${queryList}.`,
+      `List the most relevant ${targetHost} articles you find with their titles and brief summaries.`,
     ].join('\n');
 
     const interaction = await withTimeout(
@@ -276,14 +312,15 @@ async function searchViaGeminiGrounding(
 
     const resolved = await Promise.all(
       rawCited.slice(0, 6).map(async (item): Promise<SahafiunCandidate | null> => {
-        const finalUrl = await resolveRedirectUrl(item.url);
-        const normalized = normalizeSahafiunUrl(finalUrl);
+        const finalUrl = await resolveRedirectUrl(item.url, targetHost);
+        const normalized = normalizeLiveSiteUrl(finalUrl, parsedOrigin.origin);
         if (!normalized) return null;
         return {
           title: decodeHtmlEntities(item.title || normalized),
           url: normalized,
           snippet: '',
           source: 'live-site',
+          siteHost: targetHost,
         };
       })
     );
@@ -292,6 +329,30 @@ async function searchViaGeminiGrounding(
   } catch {
     return [];
   }
+}
+
+async function queryLiveOrigin(
+  ai: GoogleGenAI,
+  modelId: string,
+  siteOrigin: string,
+  liveQueries: string[],
+  allowGrounding: boolean
+): Promise<SahafiunCandidate[]> {
+  const [wpSearchResults, wpRecentResults, rssResults] = await Promise.all([
+    Promise.all(liveQueries.slice(0, 2).map((q) => fetchWordPressPostsForOrigin(siteOrigin, q))).then(
+      (arr) => arr.flat()
+    ),
+    fetchWordPressPostsForOrigin(siteOrigin),
+    fetchRssFeedForOrigin(siteOrigin),
+  ]);
+
+  const combinedFast = [...wpSearchResults, ...rssResults, ...wpRecentResults];
+  const needGrounding = allowGrounding && combinedFast.length === 0;
+  const groundedResults = needGrounding
+    ? await searchViaGeminiGrounding(ai, modelId, liveQueries, siteOrigin)
+    : [];
+
+  return [...wpSearchResults, ...groundedResults, ...rssResults, ...wpRecentResults];
 }
 
 async function extractSearchQueriesFromBinarySource(
@@ -305,7 +366,7 @@ async function extractSearchQueriesFromBinarySource(
       type: 'text',
       text: [
         headlineOrTopic ? `Target topic/headline: ${headlineOrTopic}` : '',
-        'Extract 6 concise search keywords or short phrases (1-3 words each) representing the main subjects, brands, locations, and themes in these source documents so we can search sahafiun.com across all categories.',
+        'Extract 6 concise search keywords or short phrases (1-3 words each) representing the main subjects, brands, locations, and themes in these source documents so we can search related articles for cross-linking.',
       ]
         .filter(Boolean)
         .join('\n'),
@@ -376,11 +437,15 @@ export async function searchSahafiunArticles(
   headlineOrTopic: string,
   options?: {
     checkLiveSite?: boolean;
+    useBuiltInIndex?: boolean;
+    customIndexFile?: { buffer: Buffer; originalname: string } | null;
+    customLiveSiteUrl?: string;
     contextHintText?: string;
     fileNames?: string[];
   }
 ): Promise<SahafiunSearchOutcome> {
-  const indexStats = getSahafiunIndexStats();
+  const useBuiltIn = options?.useBuiltInIndex !== false && !options?.customIndexFile;
+  const builtInStats = useBuiltIn ? getSahafiunIndexStats() : { loaded: false, articleCount: 0, fileName: '' };
 
   // 1. Extract keywords locally first (zero Gemini tokens) from text blocks, extraction digest, filenames, or headline
   const readableTexts = collectReadableTextFromBlocks(sourceBlocks);
@@ -404,43 +469,70 @@ export async function searchSahafiunArticles(
     searchTerms = Array.from(new Set([...aiQueries, ...expanded, ...searchTerms]));
   }
 
-  // 2. Search local llms-full.txt index first (instant, zero API tokens)
-  const localResult = searchLocalSahafiunIndex(searchTerms, headlineOrTopic, 14);
+  // 2. Search uploaded custom source file OR built-in index (zero API tokens)
+  let localResult: { matches: Array<{ title: string; url: string; snippet: string; score: number }>; strongMatchCount: number; totalIndexed: number } = {
+    matches: [],
+    strongMatchCount: 0,
+    totalIndexed: 0,
+  };
+  let indexSourceLabel = 'None';
+
+  if (options?.customIndexFile) {
+    localResult = searchCustomCrossLinkBuffer(
+      options.customIndexFile.buffer,
+      options.customIndexFile.originalname,
+      searchTerms,
+      headlineOrTopic,
+      14
+    );
+    indexSourceLabel = options.customIndexFile.originalname;
+  } else if (useBuiltIn) {
+    localResult = searchLocalSahafiunIndex(searchTerms, headlineOrTopic, 14);
+    indexSourceLabel = 'Built-in llms-full.txt';
+  }
+
   const localCandidates: SahafiunCandidate[] = localResult.matches.map((m) => ({
     title: m.title,
     url: m.url,
     snippet: m.snippet,
     source: 'local-index',
+    siteHost: (() => {
+      try {
+        return cleanHostname(new URL(m.url).hostname);
+      } catch {
+        return undefined;
+      }
+    })(),
   }));
 
-  // 3. Query live sahafiun.com only when needed (< 3 strong local matches or explicitly requested) with a strict total deadline
-  const shouldSearchLiveSite =
-    Boolean(options?.checkLiveSite) || localResult.strongMatchCount < 3;
+  // 3. Collect explicit live origins to check (sahafiun.com and/or user-supplied live site)
+  const liveOriginsToCheck: Array<{ origin: string; host: string }> = [];
+
+  if (options?.customLiveSiteUrl?.trim()) {
+    const validatedCustom = await validatePublicHttpsUrl(
+      options.customLiveSiteUrl.trim(),
+      'Additional live site URL'
+    );
+    liveOriginsToCheck.push({ origin: validatedCustom.origin, host: validatedCustom.host });
+  }
+
+  const shouldCheckLiveSahafiun =
+    Boolean(options?.checkLiveSite) ||
+    (useBuiltIn && !options?.customLiveSiteUrl && localResult.strongMatchCount < 3);
+
+  if (shouldCheckLiveSahafiun) {
+    liveOriginsToCheck.push({ origin: 'https://sahafiun.com', host: 'sahafiun.com' });
+  }
 
   let liveCandidates: SahafiunCandidate[] = [];
-  if (shouldSearchLiveSite) {
+  if (liveOriginsToCheck.length > 0) {
     const liveQueries = searchTerms.slice(0, 4);
     liveCandidates = await withTimeout(
-      (async () => {
-        const [wpSearchResults, wpRecentResults, rssResults] = await Promise.all([
-          Promise.all(liveQueries.slice(0, 2).map((q) => fetchWordPressPosts(q))).then((arr) =>
-            arr.flat()
-          ),
-          fetchWordPressPosts(),
-          fetchSahafiunRssFeed(),
-        ]);
-
-        const combinedFast = [...wpSearchResults, ...rssResults, ...wpRecentResults];
-        const needGrounding =
-          Boolean(options?.checkLiveSite) ||
-          (localCandidates.length === 0 && combinedFast.length === 0);
-
-        const groundedResults = needGrounding
-          ? await searchViaGeminiGrounding(ai, modelId, liveQueries)
-          : [];
-
-        return [...wpSearchResults, ...groundedResults, ...rssResults, ...wpRecentResults];
-      })(),
+      Promise.all(
+        liveOriginsToCheck.map((target) =>
+          queryLiveOrigin(ai, modelId, target.origin, liveQueries, true)
+        )
+      ).then((arrays) => arrays.flat()),
       8000,
       []
     );
@@ -459,6 +551,7 @@ export async function searchSahafiunArticles(
         snippet: existing.snippet || c.snippet,
         category: existing.category || c.category,
         source: existing.source,
+        siteHost: existing.siteHost || c.siteHost,
       });
     }
   };
@@ -467,10 +560,16 @@ export async function searchSahafiunArticles(
     addCandidate(c);
   }
 
+  const indexCount = options?.customIndexFile
+    ? localResult.totalIndexed
+    : builtInStats.articleCount;
+
   return {
     candidates: Array.from(byUrl.values()).slice(0, 22),
-    localIndexCount: indexStats.articleCount,
+    localIndexCount: indexCount,
     localMatchCount: localCandidates.length,
-    usedLiveSiteFallback: shouldSearchLiveSite,
+    usedLiveSiteFallback: liveOriginsToCheck.length > 0,
+    indexSourceLabel,
+    checkedLiveSites: liveOriginsToCheck.map((t) => t.host),
   };
 }

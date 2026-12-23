@@ -95,14 +95,205 @@ function buildSnippet(cleanedBody: string): string {
   return cleanedBody.slice(0, 280).trim();
 }
 
-function normalizeUrl(rawUrl: string): string {
+function normalizeArticleUrl(rawUrl: string): string | null {
   try {
-    const u = new URL(rawUrl.trim());
-    const p = u.pathname.replace(/\/+$/, '');
-    return `https://sahafiun.com${p}/`;
+    const u = new URL((rawUrl || '').trim());
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+    u.hash = '';
+    const cleanPath = u.pathname === '/' ? '/' : u.pathname.replace(/\/+$/, '') + '/';
+    return `${u.origin}${cleanPath}${u.search}`;
   } catch {
-    return rawUrl.trim();
+    return null;
   }
+}
+
+interface RawArticleEntry {
+  title: string;
+  url: string;
+  body: string;
+}
+
+function buildIndexedCorpus(entries: RawArticleEntry[]): {
+  articles: IndexedSahafiunArticle[];
+  docFreq: Map<string, number>;
+} {
+  const articles: IndexedSahafiunArticle[] = [];
+  const docFreq = new Map<string, number>();
+  const seenUrls = new Set<string>();
+
+  for (const entry of entries.slice(0, 2500)) {
+    const url = normalizeArticleUrl(entry.url);
+    if (!url || seenUrls.has(url)) continue;
+    seenUrls.add(url);
+
+    const title = decodeBasicEntities(entry.title || '');
+    const cleanedBody = cleanArticleMarkdown(entry.body || '');
+    if (!title && !cleanedBody) continue;
+
+    const slug = url.replace(/^https?:\/\/[^/]+/, '').replace(/\//g, ' ').replace(/-/g, ' ');
+    const effectiveTitle = title || slug.trim() || url;
+    const titleTokens = new Set(tokenize(`${effectiveTitle} ${slug}`));
+    const allTokens = [
+      ...tokenize(effectiveTitle),
+      ...tokenize(effectiveTitle),
+      ...tokenize(cleanedBody),
+    ];
+    const tokenFreq = new Map<string, number>();
+
+    for (const tok of allTokens) {
+      tokenFreq.set(tok, (tokenFreq.get(tok) || 0) + 1);
+    }
+
+    for (const uniqueTok of tokenFreq.keys()) {
+      docFreq.set(uniqueTok, (docFreq.get(uniqueTok) || 0) + 1);
+    }
+
+    articles.push({
+      title: effectiveTitle,
+      url,
+      slug,
+      snippet: buildSnippet(cleanedBody),
+      body: cleanedBody.slice(0, 2400),
+      titleTokens,
+      tokenFreq,
+    });
+  }
+
+  return { articles, docFreq };
+}
+
+function parseLlmsFullBlocks(rawText: string): RawArticleEntry[] {
+  const headerRegex = /^#\s+([^\n]+)\n+URL:\s*(https?:\/\/[^\s]+)/gm;
+  const matches = Array.from(rawText.matchAll(headerRegex));
+  const entries: RawArticleEntry[] = [];
+
+  for (let i = 0; i < matches.length; i++) {
+    const current = matches[i];
+    const next = matches[i + 1];
+    const bodyStart = (current.index ?? 0) + current[0].length;
+    const bodyEnd = next?.index ?? rawText.length;
+    entries.push({
+      title: current[1] || '',
+      url: current[2] || '',
+      body: rawText.slice(bodyStart, bodyEnd),
+    });
+  }
+
+  return entries;
+}
+
+function titleFromUrlSlug(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    const segments = u.pathname.split('/').filter(Boolean);
+    const last = segments[segments.length - 1] || u.hostname;
+    return last.replace(/\.[a-z0-9]{1,5}$/i, '').replace(/[-_]+/g, ' ').trim() || u.hostname;
+  } catch {
+    return rawUrl;
+  }
+}
+
+export function parseCustomCrossLinkFile(
+  buffer: Buffer,
+  filename: string
+): { articles: IndexedSahafiunArticle[]; docFreq: Map<string, number> } {
+  const rawText = buffer.toString('utf-8').slice(0, 5 * 1024 * 1024);
+  const ext = path.extname(filename || '').toLowerCase();
+  const trimmed = rawText.trim();
+  const entries: RawArticleEntry[] = [];
+
+  // 1. JSON array or { articles / items }
+  if (ext === '.json' || trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object'
+          ? ((parsed as Record<string, unknown>).articles ??
+            (parsed as Record<string, unknown>).items ??
+            (parsed as Record<string, unknown>).posts ??
+            [])
+          : [];
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Record<string, unknown>;
+          const url = String(rec.url ?? rec.link ?? rec.href ?? '').trim();
+          const title = String(rec.title ?? rec.name ?? '').trim();
+          const body = String(rec.snippet ?? rec.summary ?? rec.description ?? rec.content ?? '').trim();
+          if (url) entries.push({ title: title || titleFromUrlSlug(url), url, body });
+        }
+      }
+      if (entries.length > 0) return buildIndexedCorpus(entries);
+    } catch {
+      // Fall through to text parsers
+    }
+  }
+
+  // 2. XML sitemap (<url><loc>...</loc></url>)
+  if (ext === '.xml' || trimmed.includes('<urlset') || trimmed.includes('<loc>')) {
+    const urlBlocks = trimmed.match(/<url>([\s\S]*?)<\/url>/gi) || [];
+    if (urlBlocks.length > 0) {
+      for (const blk of urlBlocks.slice(0, 2500)) {
+        const locMatch = blk.match(/<loc>\s*(https?:\/\/[^<\s]+)\s*<\/loc>/i);
+        if (!locMatch) continue;
+        const titleMatch = blk.match(/<(?:news:)?title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/(?:news:)?title>/i);
+        const url = locMatch[1].trim();
+        entries.push({
+          title: (titleMatch?.[1] || '').trim() || titleFromUrlSlug(url),
+          url,
+          body: '',
+        });
+      }
+      if (entries.length > 0) return buildIndexedCorpus(entries);
+    }
+    const bareLocs = Array.from(trimmed.matchAll(/<loc>\s*(https?:\/\/[^<\s]+)\s*<\/loc>/gi));
+    for (const m of bareLocs.slice(0, 2500)) {
+      const url = m[1].trim();
+      entries.push({ title: titleFromUrlSlug(url), url, body: '' });
+    }
+    if (entries.length > 0) return buildIndexedCorpus(entries);
+  }
+
+  // 3. llms-full.txt (# Title + URL: https://...)
+  const llmsBlocks = parseLlmsFullBlocks(rawText);
+  if (llmsBlocks.length > 0) {
+    return buildIndexedCorpus(llmsBlocks);
+  }
+
+  // 4. CSV / TSV or Markdown links / plain URL lines
+  const lines = rawText.split(/\r?\n/);
+  for (const line of lines) {
+    const cleanLine = line.trim();
+    if (!cleanLine || cleanLine.startsWith('#')) continue;
+
+    // Markdown link [Title](https://...)
+    const mdMatches = Array.from(cleanLine.matchAll(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g));
+    if (mdMatches.length > 0) {
+      for (const m of mdMatches) {
+        entries.push({ title: m[1].trim(), url: m[2].trim(), body: cleanLine });
+      }
+      continue;
+    }
+
+    // CSV/pipe separated or bare URL line
+    const urlMatch = cleanLine.match(/https?:\/\/[^\s,"'<>]+/);
+    if (urlMatch) {
+      const url = urlMatch[0].replace(/[),.;]+$/, '');
+      const titlePart = cleanLine
+        .replace(urlMatch[0], ' ')
+        .replace(/[,|\t;"]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      entries.push({
+        title: titlePart.length >= 3 ? titlePart.slice(0, 180) : titleFromUrlSlug(url),
+        url,
+        body: titlePart,
+      });
+    }
+  }
+
+  return buildIndexedCorpus(entries);
 }
 
 function loadIndex(): { articles: IndexedSahafiunArticle[]; docFreq: Map<string, number> } {
@@ -117,50 +308,7 @@ function loadIndex(): { articles: IndexedSahafiunArticle[]; docFreq: Map<string,
   }
 
   const rawText = fs.readFileSync(INDEX_FILE_PATH, 'utf-8');
-  const headerRegex = /^#\s+([^\n]+)\n+URL:\s*(https?:\/\/[^\s]+)/gm;
-  const matches = Array.from(rawText.matchAll(headerRegex));
-
-  const articles: IndexedSahafiunArticle[] = [];
-  const docFreq = new Map<string, number>();
-  const seenUrls = new Set<string>();
-
-  for (let i = 0; i < matches.length; i++) {
-    const current = matches[i];
-    const next = matches[i + 1];
-
-    const title = decodeBasicEntities(current[1] || '');
-    const url = normalizeUrl(current[2] || '');
-    if (!title || !url || seenUrls.has(url)) continue;
-    seenUrls.add(url);
-
-    const bodyStart = (current.index ?? 0) + current[0].length;
-    const bodyEnd = next?.index ?? rawText.length;
-    const rawBody = rawText.slice(bodyStart, bodyEnd);
-    const cleanedBody = cleanArticleMarkdown(rawBody);
-    const slug = url.replace(/^https?:\/\/[^/]+/, '').replace(/\//g, ' ').replace(/-/g, ' ');
-
-    const titleTokens = new Set(tokenize(`${title} ${slug}`));
-    const allTokens = [...tokenize(title), ...tokenize(title), ...tokenize(cleanedBody)];
-    const tokenFreq = new Map<string, number>();
-
-    for (const tok of allTokens) {
-      tokenFreq.set(tok, (tokenFreq.get(tok) || 0) + 1);
-    }
-
-    for (const uniqueTok of tokenFreq.keys()) {
-      docFreq.set(uniqueTok, (docFreq.get(uniqueTok) || 0) + 1);
-    }
-
-    articles.push({
-      title,
-      url,
-      slug,
-      snippet: buildSnippet(cleanedBody),
-      body: cleanedBody.slice(0, 2400),
-      titleTokens,
-      tokenFreq,
-    });
-  }
+  const { articles, docFreq } = buildIndexedCorpus(parseLlmsFullBlocks(rawText));
 
   cachedArticles = articles;
   cachedDocFreq = docFreq;
@@ -213,10 +361,9 @@ export function extractLocalSearchTerms(sourceTexts: string[], headlineOrTopic: 
 
 const MAX_TERMS = 100;
 
-/**
- * Searches the in-memory llms-full.txt index without making any network or LLM calls.
- */
-export function searchLocalSahafiunIndex(
+function searchIndexedCorpus(
+  articles: IndexedSahafiunArticle[],
+  docFreq: Map<string, number>,
   terms: string[],
   headlineOrTopic = '',
   maxResults = 15
@@ -225,7 +372,6 @@ export function searchLocalSahafiunIndex(
   strongMatchCount: number;
   totalIndexed: number;
 } {
-  const { articles, docFreq } = loadIndex();
   const N = articles.length;
   const safeInputTerms = Array.isArray(terms) ? terms.slice(0, MAX_TERMS) : [];
   if (N === 0 || safeInputTerms.length === 0) {
@@ -306,4 +452,38 @@ export function searchLocalSahafiunIndex(
     strongMatchCount,
     totalIndexed: N,
   };
+}
+
+/**
+ * Searches the built-in in-memory llms-full.txt index without making any network or LLM calls.
+ */
+export function searchLocalSahafiunIndex(
+  terms: string[],
+  headlineOrTopic = '',
+  maxResults = 15
+): {
+  matches: LocalSahafiunMatch[];
+  strongMatchCount: number;
+  totalIndexed: number;
+} {
+  const { articles, docFreq } = loadIndex();
+  return searchIndexedCorpus(articles, docFreq, terms, headlineOrTopic, maxResults);
+}
+
+/**
+ * Searches a user-uploaded custom cross-link index file in memory (per-request).
+ */
+export function searchCustomCrossLinkBuffer(
+  buffer: Buffer,
+  filename: string,
+  terms: string[],
+  headlineOrTopic = '',
+  maxResults = 15
+): {
+  matches: LocalSahafiunMatch[];
+  strongMatchCount: number;
+  totalIndexed: number;
+} {
+  const { articles, docFreq } = parseCustomCrossLinkFile(buffer, filename);
+  return searchIndexedCorpus(articles, docFreq, terms, headlineOrTopic, maxResults);
 }
