@@ -148,7 +148,7 @@
     },
     "PublishingIntegration": {
       "title": "PublishingIntegration",
-      "description": "Encrypted per-user publishing connection settings for WordPress, Ghost, Webflow, Shopify, Beehiiv, or Hashnode.",
+      "description": "Encrypted per-user publishing connection settings for WordPress, Ghost, Webflow, Shopify, Beehiiv, Hashnode, or Blogger.",
       "type": "object",
       "properties": {
         "userId": {
@@ -160,7 +160,7 @@
         },
         "platform": {
           "type": "string",
-          "enum": ["wordpress", "ghost", "webflow", "shopify", "beehiiv", "hashnode"],
+          "enum": ["wordpress", "ghost", "webflow", "shopify", "beehiiv", "hashnode", "blogger"],
           "description": "Publishing platform identifier matching document integrationId."
         },
         "siteUrl": {
@@ -270,7 +270,7 @@
     },
     "/users/{userId}/integrations/{integrationId}": {
       "schema": { "$ref": "#/entities/PublishingIntegration" },
-      "description": "Encrypted per-user publishing integration configurations (WordPress, Ghost, Webflow, Shopify, Beehiiv, Hashnode) strictly isolated to their owner."
+      "description": "Encrypted per-user publishing integration configurations (WordPress, Ghost, Webflow, Shopify, Beehiiv, Hashnode, Blogger) strictly isolated to their owner."
     }
   }
 }

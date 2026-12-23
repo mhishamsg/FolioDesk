@@ -51,6 +51,13 @@ export const PLATFORM_INFO: Record<PublishingPlatform, PlatformDisplayInfo> = {
     authSchemeLabel: 'Personal Access Token',
     defaultStatusHint: 'Automatically converts HTML to Markdown for publishPost / createDraft.',
   },
+  blogger: {
+    id: 'blogger',
+    label: 'Blogger / Blogspot (Google API v3)',
+    shortLabel: 'Blogger',
+    authSchemeLabel: 'Google OAuth 2.0 Bearer Token',
+    defaultStatusHint: 'Requires a Google OAuth 2.0 access token with the https://www.googleapis.com/auth/blogger scope.',
+  },
 };
 
 export const PLATFORM_LIST: PlatformDisplayInfo[] = [
@@ -60,4 +67,5 @@ export const PLATFORM_LIST: PlatformDisplayInfo[] = [
   PLATFORM_INFO.shopify,
   PLATFORM_INFO.beehiiv,
   PLATFORM_INFO.hashnode,
+  PLATFORM_INFO.blogger,
 ];

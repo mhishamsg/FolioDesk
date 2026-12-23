@@ -25,7 +25,7 @@ service cloud.firestore {
     }
 
     function isAllowedPlatform(id) {
-      return id in ['wordpress', 'ghost', 'webflow', 'shopify', 'beehiiv', 'hashnode'];
+      return id in ['wordpress', 'ghost', 'webflow', 'shopify', 'beehiiv', 'hashnode', 'blogger'];
     }
 
     function incoming() {

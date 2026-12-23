@@ -149,7 +149,7 @@ export function PublishingSettingsModal({
         imageField: imageField.trim() || 'main-image',
       };
     }
-    if (selectedPlatform === 'shopify') {
+    if (selectedPlatform === 'shopify' || selectedPlatform === 'blogger') {
       return { blogId: blogId.trim() };
     }
     if (selectedPlatform === 'beehiiv' || selectedPlatform === 'hashnode') {
@@ -706,6 +706,45 @@ export function PublishingSettingsModal({
                   required={!dryRun && !currentRecord}
                   placeholder={dryRun ? 'Optional in Dry Run mode' : 'Paste API token'}
                 />
+              </div>
+            )}
+
+            {selectedPlatform === 'blogger' && (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <label htmlFor="blogger-blog-id" className="block text-xs font-medium text-slate-800">
+                      Blogger Blog ID
+                    </label>
+                    <input
+                      id="blogger-blog-id"
+                      type="text"
+                      required
+                      value={blogId}
+                      onChange={(e) => setBlogId(e.target.value)}
+                      placeholder="2399953"
+                      className="w-full rounded-md border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900 placeholder:font-sans placeholder:text-slate-400 focus:border-blue-600 focus:bg-white focus:outline-none"
+                    />
+                  </div>
+                  <SecretInput
+                    id="blogger-oauth-token"
+                    label="OAuth 2.0 Access Token"
+                    value={secret}
+                    onChange={setSecret}
+                    show={showSecret}
+                    onToggleShow={() => setShowSecret((p) => !p)}
+                    required={!dryRun && !currentRecord}
+                    placeholder={dryRun ? 'Optional in Dry Run mode' : 'ya29.a0...'}
+                  />
+                </div>
+                <p className="rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] leading-relaxed text-slate-600">
+                  Requires a Google OAuth 2.0 access token granted with the{' '}
+                  <span className="font-mono text-slate-800">
+                    https://www.googleapis.com/auth/blogger
+                  </span>{' '}
+                  scope. Your Blog ID appears in your Blogger dashboard URL after{' '}
+                  <span className="font-mono text-slate-700">/blog/posts/</span>.
+                </p>
               </div>
             )}
 

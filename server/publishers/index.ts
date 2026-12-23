@@ -7,6 +7,7 @@ import type {
   SimulatedErrorMode,
 } from '../../src/types.ts';
 import { beehiivAdapter } from './beehiivAdapter.ts';
+import { bloggerAdapter } from './bloggerAdapter.ts';
 import { ghostAdapter } from './ghostAdapter.ts';
 import { hashnodeAdapter } from './hashnodeAdapter.ts';
 import { shopifyAdapter } from './shopifyAdapter.ts';
@@ -30,6 +31,7 @@ const PUBLISHER_REGISTRY: Record<PublishingPlatform, BlogPublisher> = {
   shopify: shopifyAdapter,
   beehiiv: beehiivAdapter,
   hashnode: hashnodeAdapter,
+  blogger: bloggerAdapter,
 };
 
 export const SUPPORTED_PLATFORMS: PublishingPlatform[] = [
@@ -39,6 +41,7 @@ export const SUPPORTED_PLATFORMS: PublishingPlatform[] = [
   'shopify',
   'beehiiv',
   'hashnode',
+  'blogger',
 ];
 
 export function isSupportedPlatform(value: string): value is PublishingPlatform {
@@ -81,6 +84,8 @@ function buildSimulatedSampleUrl(
       return `https://app.beehiiv.com/publications/${ctx.config?.publicationId || 'pub'}/posts/${mockId}`;
     case 'hashnode':
       return `https://hashnode.com/preview/${payload.slug}-${mockId}`;
+    case 'blogger':
+      return `https://sandbox.blogspot.com/2026/12/${payload.slug}.html`;
   }
 }
 
@@ -172,6 +177,17 @@ function buildSimulatedSuccessResponse(
                   },
                 },
               },
+        dryRun: true,
+      };
+    case 'blogger':
+      return {
+        kind: 'blogger#post',
+        id: mockId,
+        blog: { id: 'sandbox-blog' },
+        url: sampleUrl,
+        title: payload.title,
+        status: payload.status === 'draft' ? 'DRAFT' : 'LIVE',
+        labels: payload.tags,
         dryRun: true,
       };
   }

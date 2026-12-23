@@ -43,6 +43,7 @@ export const PUBLISHING_PLATFORMS: PublishingPlatform[] = [
   'shopify',
   'beehiiv',
   'hashnode',
+  'blogger',
 ];
 
 export const OUTPUTS_PAGE_SIZE = 20;

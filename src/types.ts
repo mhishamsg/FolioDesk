@@ -94,7 +94,8 @@ export type PublishingPlatform =
   | 'webflow'
   | 'shopify'
   | 'beehiiv'
-  | 'hashnode';
+  | 'hashnode'
+  | 'blogger';
 
 export type PublishPostStatus = 'draft' | 'published';
 
