@@ -146,19 +146,56 @@ export async function validateAndNormalizeWpSiteUrl(rawUrl: string): Promise<{
   return { siteUrl, siteHost: host };
 }
 
+function getAllowedWordPressOrigin(): string {
+  const configured = (process.env.WORDPRESS_URL || '').trim();
+  if (!configured) {
+    throw new WordPressError(
+      'WORDPRESS_URL is not configured on the server. Add your allowed WordPress site URL in Settings > Secrets.',
+      503
+    );
+  }
+  let parsedEnv: URL;
+  try {
+    parsedEnv = new URL(configured);
+  } catch {
+    throw new WordPressError('WORDPRESS_URL server configuration is not a valid URL.', 500);
+  }
+  if (parsedEnv.protocol !== 'https:') {
+    throw new WordPressError('WORDPRESS_URL must use HTTPS.', 500);
+  }
+  return parsedEnv.origin;
+}
+
 async function safeWordPressFetch(
   targetUrl: string,
-  expectedOrigin: string,
+  _expectedOrigin: string,
   init: RequestInit
 ): Promise<globalThis.Response> {
+  const allowedOrigin = getAllowedWordPressOrigin();
+  // Reject private/loopback/link-local/reserved hosts before issuing outbound requests
+  await validateAndNormalizeWpSiteUrl(allowedOrigin);
+
   let currentUrl = targetUrl;
 
   for (let hop = 0; hop < 3; hop++) {
-    const parsed = new URL(currentUrl);
-    if (parsed.protocol !== 'https:') {
-      throw new WordPressError('WordPress endpoint must remain on HTTPS.', 400);
+    const target = new URL(currentUrl);
+    const relativePath = `${target.pathname}${target.search}`;
+    if (
+      target.protocol !== 'https:' ||
+      target.origin !== allowedOrigin ||
+      !relativePath.startsWith('/') ||
+      relativePath.startsWith('//') ||
+      !target.pathname.includes('/wp-json/')
+    ) {
+      throw new WordPressError('Invalid WordPress endpoint.', 400);
     }
-    const resp = await fetch(parsed.toString(), {
+
+    const safeTarget = new URL(relativePath, allowedOrigin);
+    if (safeTarget.protocol !== 'https:' || safeTarget.origin !== allowedOrigin) {
+      throw new WordPressError('Invalid WordPress endpoint.', 400);
+    }
+
+    const resp = await fetch(safeTarget.toString(), {
       ...init,
       redirect: 'manual',
       signal: AbortSignal.timeout(8000),
@@ -169,14 +206,10 @@ async function safeWordPressFetch(
       if (!location) {
         throw new WordPressError('WordPress returned an incomplete redirect response.', 502);
       }
-      const nextUrl = new URL(location, parsed);
-      // Allow redirects only within the validated HTTPS WordPress host or www alias
-      const cleanHost = (h: string) => h.toLowerCase().replace(/^www\./, '');
-      const origHost = new URL(expectedOrigin).hostname;
-      if (nextUrl.protocol !== 'https:' || cleanHost(nextUrl.hostname) !== cleanHost(origHost)) {
+      const nextUrl = new URL(location, safeTarget);
+      if (nextUrl.protocol !== 'https:' || nextUrl.origin !== allowedOrigin) {
         throw new WordPressError('WordPress redirected to an untrusted external host.', 400);
       }
-      await validateAndNormalizeWpSiteUrl(nextUrl.origin);
       currentUrl = nextUrl.toString();
       continue;
     }
