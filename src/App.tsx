@@ -10,6 +10,7 @@ import {
   FileText,
   FolderOpen,
   Globe,
+  HelpCircle,
   History,
   Loader2,
   LogOut,
@@ -60,6 +61,7 @@ import { SignInScreen } from './components/SignInScreen.tsx';
 import { HistoryView } from './components/HistoryView.tsx';
 import { TermsModal } from './components/TermsModal.tsx';
 import { PublishingSettingsModal } from './components/PublishingSettingsModal.tsx';
+import { HelpView } from './components/HelpView.tsx';
 import { createSampleFilesForCategory } from './components/SampleLoader.ts';
 import { PLATFORM_INFO } from './utils/publishingPlatforms.ts';
 import { safeReadJsonResponse } from './utils/safeFetchJson.ts';
@@ -109,7 +111,7 @@ function serializeExtractionContext(extraction: ExtractionResult | null | undefi
   return parts.join('\n\n').slice(0, 9000);
 }
 
-type ActiveTab = 'overview' | 'extract' | 'report' | 'pdf' | 'blog' | 'history';
+type ActiveTab = 'overview' | 'extract' | 'report' | 'pdf' | 'blog' | 'history' | 'help';
 
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB per file
 const MAX_SESSION_FILES = 15;
@@ -128,6 +130,7 @@ export default function App() {
   const crossLinkFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
+  const [lastWorkspaceTab, setLastWorkspaceTab] = useState<Exclude<ActiveTab, 'help'>>('overview');
   const [files, setFiles] = useState<UploadedFileMeta[]>([]);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -1127,7 +1130,7 @@ export default function App() {
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
       {/* Top Bar Contract: Zone 1 (1-line brand) — Zone 2 (nav links) — Zone 3 (user + CTA) */}
-      <header className="sticky top-0 z-30 flex items-center justify-between gap-6 border-b border-slate-200 bg-white px-6 py-3.5">
+      <header className="sticky top-0 z-30 flex items-center justify-between gap-4 border-b border-slate-200 bg-white px-4 py-3.5 sm:px-6">
         <a
           href="#top"
           onClick={(e) => {
@@ -1139,7 +1142,7 @@ export default function App() {
           FolioDesk
         </a>
 
-        <nav className="hidden md:flex items-center gap-5 text-sm font-medium">
+        <nav className="hidden lg:flex items-center gap-5 text-sm font-medium">
           {(
             [
               { id: 'overview', label: 'Overview' },
@@ -1202,27 +1205,52 @@ export default function App() {
             className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50"
           >
             <LogOut className="h-3.5 w-3.5" />
-            <span>Sign out</span>
+            <span className="hidden sm:inline">Sign out</span>
           </button>
 
           <button
             type="button"
             onClick={handleRunSelectedTasks}
             disabled={isRunningAll}
-            className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md bg-blue-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800 disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
+            className="inline-flex items-center gap-2 whitespace-nowrap shrink-0 rounded-md bg-blue-700 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-blue-800 disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 sm:px-4"
           >
             {isRunningAll ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
               <Play className="h-3.5 w-3.5" />
             )}
-            {isRunningAll ? 'Processing...' : 'Run Selected Tasks'}
+            <span className="hidden sm:inline">
+              {isRunningAll ? 'Processing...' : 'Run Selected Tasks'}
+            </span>
+            <span className="sm:hidden">{isRunningAll ? 'Running...' : 'Run'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (activeTab === 'help') {
+                setActiveTab(lastWorkspaceTab);
+              } else {
+                setLastWorkspaceTab(activeTab);
+                setActiveTab('help');
+              }
+            }}
+            aria-label="Help & User Guide"
+            aria-pressed={activeTab === 'help'}
+            title="Help & User Guide"
+            className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700 ${
+              activeTab === 'help'
+                ? 'border-blue-700 bg-blue-50 text-blue-700'
+                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+            }`}
+          >
+            <HelpCircle className="h-4 w-4" />
           </button>
         </div>
       </header>
 
-      {/* Mobile Tab Bar */}
-      <div className="flex md:hidden items-center gap-2 overflow-x-auto border-b border-slate-200 bg-white px-4 py-2">
+      {/* Compact Tab Bar (mobile & tablet) */}
+      <div className="flex lg:hidden items-center gap-2 overflow-x-auto border-b border-slate-200 bg-white px-4 py-2">
         {(
           [
             { id: 'overview', label: 'Overview' },
@@ -2080,6 +2108,9 @@ export default function App() {
                 onDeleteOutput={(rec) => void handleDeleteSavedOutput(rec)}
               />
             )}
+            {activeTab === 'help' && (
+              <HelpView onClose={() => setActiveTab(lastWorkspaceTab)} />
+            )}
           </div>
         </main>
       </div>
@@ -2088,6 +2119,18 @@ export default function App() {
         <div className="mx-auto flex flex-wrap items-center justify-between gap-4">
           <span>FolioDesk · Authenticated Research &amp; Publishing Workbench</span>
           <div className="flex items-center gap-4">
+            <button
+              type="button"
+              onClick={() => {
+                if (activeTab !== 'help') {
+                  setLastWorkspaceTab(activeTab);
+                }
+                setActiveTab('help');
+              }}
+              className="font-medium text-slate-700 hover:text-slate-900 hover:underline"
+            >
+              Help &amp; Guide
+            </button>
             <a
               href={TERMS_URL}
               target="_blank"
