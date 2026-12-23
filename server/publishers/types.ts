@@ -384,7 +384,7 @@ export async function safeVerifiedExternalFetch(
     const resp = await fetch(safeUrl.toString(), {
       ...init,
       redirect: 'manual',
-      signal: AbortSignal.timeout(10000),
+      signal: init.signal ?? AbortSignal.timeout(10000),
     });
 
     if (resp.status >= 300 && resp.status < 400) {

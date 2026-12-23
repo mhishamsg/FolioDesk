@@ -53,6 +53,13 @@ function parseGhostAdminKey(rawKey: string, allowSampleFallback = false): {
   };
 }
 
+function signGhostJwt(header: string, payload: string, signingKey: Buffer): string {
+  return crypto
+    .createHmac('sha256', signingKey)
+    .update(`${header}.${payload}`)
+    .digest('base64url');
+}
+
 export function mintGhostAdminJwt(adminApiKey: string, allowSampleFallback = false): {
   token: string;
   keyId: string;
@@ -67,10 +74,7 @@ export function mintGhostAdminJwt(adminApiKey: string, allowSampleFallback = fal
     JSON.stringify({ iat: nowSec, exp: nowSec + 5 * 60, aud: '/admin/' }),
     'utf8'
   ).toString('base64url');
-  const signature = crypto
-    .createHmac('sha256', secretBuffer)
-    .update(`${header}.${payload}`)
-    .digest('base64url');
+  const signature = signGhostJwt(header, payload, secretBuffer);
 
   return {
     token: `${header}.${payload}.${signature}`,

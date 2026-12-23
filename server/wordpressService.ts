@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import type { GeneratedBlog, PublishPostStatus, WordPressSyncMeta } from '../src/types.ts';
 import { UnsafeUrlError, validatePublicHttpsUrl } from './urlSafety.ts';
 import { getPublishingVaultKey } from './publishers/vault.ts';
+import { PublishingError, safeVerifiedExternalFetch } from './publishers/types.ts';
 
 function getVaultKey(requestedVersion?: string): {
   key: Buffer;
@@ -43,15 +44,15 @@ export async function validateAndNormalizeWpSiteUrl(rawUrl: string): Promise<{
   }
 }
 
-function getOptionalEnvWordPressOrigin(): string | null {
+function getOptionalEnvWordPressUrl(): URL | null {
   const raw = (process.env.WORDPRESS_URL || '').trim();
   if (!raw) return null;
   try {
     const parsed = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
-    if (parsed.protocol !== 'https:') {
-      throw new WordPressError('Configured WORDPRESS_URL must use HTTPS.', 500);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+      throw new WordPressError('Configured WORDPRESS_URL must be an HTTPS URL without embedded credentials.', 500);
     }
-    return parsed.origin;
+    return parsed;
   } catch (err) {
     if (err instanceof WordPressError) throw err;
     throw new WordPressError('Configured WORDPRESS_URL is not a valid URL.', 500);
@@ -63,73 +64,103 @@ async function safeWordPressFetch(
   expectedSiteUrl: string,
   init: RequestInit
 ): Promise<globalThis.Response> {
-  // Enforce optional server-wide WORDPRESS_URL origin allowlist if configured,
-  // otherwise use the signed-in user's verified HTTPS WordPress origin.
-  const envAllowedOrigin = getOptionalEnvWordPressOrigin();
+  const envAllowedUrl = getOptionalEnvWordPressUrl();
   const verifiedSite = await validateAndNormalizeWpSiteUrl(expectedSiteUrl);
-  let allowedOrigin = envAllowedOrigin || new URL(verifiedSite.siteUrl).origin;
+  const verifiedOrigin = new URL(verifiedSite.siteUrl).origin;
 
-  if (envAllowedOrigin && new URL(verifiedSite.siteUrl).origin !== envAllowedOrigin) {
-    throw new WordPressError('WordPress endpoint is outside the allowed site origin.', 400);
-  }
-
-  let currentUrl = targetUrl;
-
-  for (let hop = 0; hop < 3; hop++) {
-    const target = new URL(currentUrl);
-    const relativePath = `${target.pathname}${target.search}`;
-    if (
-      target.protocol !== 'https:' ||
-      target.origin !== allowedOrigin ||
-      (target.port !== '' && target.port !== '443') ||
-      target.username !== '' ||
-      target.password !== '' ||
-      !relativePath.startsWith('/') ||
-      relativePath.startsWith('//') ||
-      !target.pathname.includes('/wp-json/wp/v2/')
-    ) {
-      throw new WordPressError('Invalid WordPress endpoint.', 400);
+  if (envAllowedUrl) {
+    if (verifiedOrigin !== envAllowedUrl.origin) {
+      throw new WordPressError('WordPress endpoint is outside the allowed site origin.', 400);
     }
 
-    // Re-verify target host & resolved DNS IPs right before fetch to reject private/loopback/link-local hosts
-    await validatePublicHttpsUrl(allowedOrigin, 'WordPress endpoint');
+    const allowedUrl = new URL(envAllowedUrl.toString());
+    let currentUrl = targetUrl;
 
-    const safeTarget = new URL(target.pathname + target.search, allowedOrigin);
-    if (safeTarget.protocol !== 'https:' || safeTarget.origin !== allowedOrigin) {
-      throw new WordPressError('Invalid WordPress endpoint.', 400);
-    }
-
-    const resp = await fetch(safeTarget.toString(), {
-      ...init,
-      redirect: 'manual',
-      signal: AbortSignal.timeout(8000),
-    });
-
-    if (resp.status >= 300 && resp.status < 400) {
-      const location = resp.headers.get('location');
-      if (!location) {
-        throw new WordPressError('WordPress returned an incomplete redirect response.', 502);
-      }
-      const nextUrl = new URL(location, safeTarget);
-      const cleanHost = (h: string) => h.toLowerCase().replace(/^www\./, '');
-      const origHost = new URL(allowedOrigin).hostname;
+    for (let hop = 0; hop < 3; hop++) {
+      const candidate = new URL(currentUrl);
+      const relativePath = `${candidate.pathname}${candidate.search}`;
       if (
-        nextUrl.protocol !== 'https:' ||
-        cleanHost(nextUrl.hostname) !== cleanHost(origHost) ||
-        (envAllowedOrigin && nextUrl.origin !== envAllowedOrigin)
+        candidate.protocol !== 'https:' ||
+        candidate.origin !== allowedUrl.origin ||
+        (candidate.port !== '' && candidate.port !== '443') ||
+        candidate.username ||
+        candidate.password ||
+        !relativePath.startsWith('/') ||
+        relativePath.startsWith('//') ||
+        !candidate.pathname.includes('/wp-json/wp/v2/')
       ) {
-        throw new WordPressError('WordPress redirected to an untrusted external host.', 400);
+        throw new WordPressError('Invalid WordPress endpoint.', 400);
       }
-      const redirectedSite = await validateAndNormalizeWpSiteUrl(nextUrl.origin);
-      allowedOrigin = new URL(redirectedSite.siteUrl).origin;
-      currentUrl = nextUrl.toString();
-      continue;
+
+      // Re-verify target host & resolved DNS IPs right before fetch to reject private/loopback/link-local hosts
+      await validatePublicHttpsUrl(allowedUrl.origin, 'WordPress endpoint');
+
+      const endpoint = new URL(allowedUrl.toString());
+      endpoint.pathname = candidate.pathname;
+      endpoint.search = candidate.search;
+
+      const resp = await fetch(endpoint.toString(), {
+        ...init,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(8000),
+      });
+
+      if (resp.status >= 300 && resp.status < 400) {
+        const location = resp.headers.get('location');
+        if (!location) {
+          throw new WordPressError('WordPress returned an incomplete redirect response.', 502);
+        }
+        const nextUrl = new URL(location, endpoint);
+        if (nextUrl.protocol !== 'https:' || nextUrl.origin !== allowedUrl.origin) {
+          throw new WordPressError('WordPress redirected to an untrusted external host.', 400);
+        }
+        currentUrl = nextUrl.toString();
+        continue;
+      }
+
+      return resp;
     }
 
-    return resp;
+    throw new WordPressError('WordPress site returned too many redirects.', 502);
   }
 
-  throw new WordPressError('WordPress site returned too many redirects.', 502);
+  // Multi-tenant per-user WordPress mode (when WORDPRESS_URL env is unset):
+  // Validate path, credentials, and public HTTPS origin, then dispatch via shared SSRF-safe fetcher.
+  const candidate = new URL(targetUrl);
+  const relativePath = `${candidate.pathname}${candidate.search}`;
+  if (
+    candidate.protocol !== 'https:' ||
+    candidate.origin !== verifiedOrigin ||
+    (candidate.port !== '' && candidate.port !== '443') ||
+    candidate.username ||
+    candidate.password ||
+    !relativePath.startsWith('/') ||
+    relativePath.startsWith('//') ||
+    !candidate.pathname.includes('/wp-json/wp/v2/')
+  ) {
+    throw new WordPressError('Invalid WordPress endpoint.', 400);
+  }
+
+  const endpoint = new URL(verifiedOrigin);
+  endpoint.pathname = candidate.pathname;
+  endpoint.search = candidate.search;
+
+  try {
+    return await safeVerifiedExternalFetch(
+      endpoint.toString(),
+      verifiedOrigin,
+      {
+        ...init,
+        signal: AbortSignal.timeout(8000),
+      },
+      'WordPress REST API'
+    );
+  } catch (err) {
+    if (err instanceof PublishingError) {
+      throw new WordPressError(err.message, err.status);
+    }
+    throw err;
+  }
 }
 
 export interface EncryptedCredentialEnvelope {
