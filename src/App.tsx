@@ -14,6 +14,7 @@ import {
   Loader2,
   LogOut,
   Play,
+  Plus,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -841,6 +842,32 @@ export default function App() {
     }
   };
 
+  const handleStartNewSession = () => {
+    if (isRunningAll) return;
+    setFiles([]);
+    setActiveTab('overview');
+    setExtractionFocus('');
+    setBlogHeadline('');
+    setBlogNotes('');
+    setExtractionResult(null);
+    setReport(null);
+    setBlog(null);
+    setCompletedTasks({});
+    setErrorBanner(null);
+    setActiveOutputId(null);
+    setWpSync(null);
+    setCombinedTotalPages(null);
+    setCombinedBreakdown([]);
+    setMergedDataPdfUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+    setCombinedPdfUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+  };
+
   const handleOpenSavedOutput = (record: UserOutputRecord) => {
     setExtractionResult(record.extractionData || null);
     setReport(record.reportData || null);
@@ -1020,6 +1047,20 @@ export default function App() {
         {/* Left Sidebar: Files & Things-to-Do Checklist */}
         <aside className="w-full shrink-0 border-b border-slate-200 bg-white lg:w-[340px] lg:border-b-0 lg:border-r">
           <div className="divide-y divide-slate-200">
+            <div className="flex items-center justify-between gap-2 px-5 py-3">
+              <span className="text-xs font-medium text-slate-500">Session</span>
+              <button
+                type="button"
+                onClick={handleStartNewSession}
+                disabled={isRunningAll}
+                title="Clear queued files and current outputs to start a new session (saved and published outputs are preserved)"
+                className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50"
+              >
+                <Plus className="h-3.5 w-3.5 text-slate-600" />
+                <span>New</span>
+              </button>
+            </div>
+
             {/* 01. Source Files */}
             <section className="p-5 space-y-3.5">
               <div className="flex items-center justify-between">
