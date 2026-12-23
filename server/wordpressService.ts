@@ -43,14 +43,35 @@ export async function validateAndNormalizeWpSiteUrl(rawUrl: string): Promise<{
   }
 }
 
+function getOptionalEnvWordPressOrigin(): string | null {
+  const raw = (process.env.WORDPRESS_URL || '').trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+    if (parsed.protocol !== 'https:') {
+      throw new WordPressError('Configured WORDPRESS_URL must use HTTPS.', 500);
+    }
+    return parsed.origin;
+  } catch (err) {
+    if (err instanceof WordPressError) throw err;
+    throw new WordPressError('Configured WORDPRESS_URL is not a valid URL.', 500);
+  }
+}
+
 async function safeWordPressFetch(
   targetUrl: string,
   expectedSiteUrl: string,
   init: RequestInit
 ): Promise<globalThis.Response> {
-  // Re-validate the user's connected WordPress site origin & DNS against private/loopback/link-local ranges
+  // Enforce optional server-wide WORDPRESS_URL origin allowlist if configured,
+  // otherwise use the signed-in user's verified HTTPS WordPress origin.
+  const envAllowedOrigin = getOptionalEnvWordPressOrigin();
   const verifiedSite = await validateAndNormalizeWpSiteUrl(expectedSiteUrl);
-  let allowedOrigin = new URL(verifiedSite.siteUrl).origin;
+  let allowedOrigin = envAllowedOrigin || new URL(verifiedSite.siteUrl).origin;
+
+  if (envAllowedOrigin && new URL(verifiedSite.siteUrl).origin !== envAllowedOrigin) {
+    throw new WordPressError('WordPress endpoint is outside the allowed site origin.', 400);
+  }
 
   let currentUrl = targetUrl;
 
@@ -60,14 +81,20 @@ async function safeWordPressFetch(
     if (
       target.protocol !== 'https:' ||
       target.origin !== allowedOrigin ||
+      (target.port !== '' && target.port !== '443') ||
+      target.username !== '' ||
+      target.password !== '' ||
       !relativePath.startsWith('/') ||
       relativePath.startsWith('//') ||
-      !target.pathname.includes('/wp-json/')
+      !target.pathname.includes('/wp-json/wp/v2/')
     ) {
       throw new WordPressError('Invalid WordPress endpoint.', 400);
     }
 
-    const safeTarget = new URL(relativePath, allowedOrigin);
+    // Re-verify target host & resolved DNS IPs right before fetch to reject private/loopback/link-local hosts
+    await validatePublicHttpsUrl(allowedOrigin, 'WordPress endpoint');
+
+    const safeTarget = new URL(target.pathname + target.search, allowedOrigin);
     if (safeTarget.protocol !== 'https:' || safeTarget.origin !== allowedOrigin) {
       throw new WordPressError('Invalid WordPress endpoint.', 400);
     }
@@ -86,7 +113,11 @@ async function safeWordPressFetch(
       const nextUrl = new URL(location, safeTarget);
       const cleanHost = (h: string) => h.toLowerCase().replace(/^www\./, '');
       const origHost = new URL(allowedOrigin).hostname;
-      if (nextUrl.protocol !== 'https:' || cleanHost(nextUrl.hostname) !== cleanHost(origHost)) {
+      if (
+        nextUrl.protocol !== 'https:' ||
+        cleanHost(nextUrl.hostname) !== cleanHost(origHost) ||
+        (envAllowedOrigin && nextUrl.origin !== envAllowedOrigin)
+      ) {
         throw new WordPressError('WordPress redirected to an untrusted external host.', 400);
       }
       const redirectedSite = await validateAndNormalizeWpSiteUrl(nextUrl.origin);

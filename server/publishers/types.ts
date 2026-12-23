@@ -140,19 +140,24 @@ export function slugifyTitle(input: string): string {
 }
 
 function decodeHtmlEntities(text: string): string {
-  return text
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'");
+  const map: Record<string, string> = {
+    '&nbsp;': ' ',
+    '&lt;': '<',
+    '&gt;': '>',
+    '&quot;': '"',
+    '&#39;': "'",
+    '&amp;': '&',
+  };
+  return (text || '').replace(/&nbsp;|&lt;|&gt;|&quot;|&#39;|&amp;/gi, (m) => map[m.toLowerCase()] ?? m);
 }
 
 function stripTagsLinear(raw: string): string {
+  if (typeof raw !== 'string') return '';
+  const MAX_LEN = 200_000;
+  const limit = Math.min(raw.length, MAX_LEN);
   let out = '';
   let inTag = false;
-  for (let i = 0; i < raw.length; i++) {
+  for (let i = 0; i < limit; i++) {
     const ch = raw[i];
     if (ch === '<') {
       inTag = true;

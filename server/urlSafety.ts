@@ -74,7 +74,11 @@ export async function validatePublicHttpsUrl(
     throw new UnsafeUrlError(`Do not embed credentials inside the ${label}.`, 400);
   }
 
-  const host = parsed.hostname.toLowerCase();
+  const rawHost = parsed.hostname.toLowerCase();
+  const host =
+    rawHost.startsWith('[') && rawHost.endsWith(']')
+      ? rawHost.slice(1, -1)
+      : rawHost;
   if (
     !host ||
     host === 'localhost' ||

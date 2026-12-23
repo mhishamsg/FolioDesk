@@ -22,7 +22,7 @@ function parseGhostAdminKey(rawKey: string, allowSampleFallback = false): {
     if (allowSampleFallback) {
       return {
         id: 'dryrun_key_id',
-        secretBuffer: crypto.createHash('sha256').update(trimmed || 'dryrun-ghost-secret').digest(),
+        secretBuffer: crypto.scryptSync(trimmed || 'dryrun-ghost-secret', 'ghost-dryrun-salt', 32),
       };
     }
     throw new PublishingError(
@@ -38,7 +38,7 @@ function parseGhostAdminKey(rawKey: string, allowSampleFallback = false): {
     if (allowSampleFallback) {
       return {
         id,
-        secretBuffer: crypto.createHash('sha256').update(secretHex).digest(),
+        secretBuffer: crypto.scryptSync(secretHex || 'dryrun-ghost-secret', 'ghost-dryrun-salt', 32),
       };
     }
     throw new PublishingError(
