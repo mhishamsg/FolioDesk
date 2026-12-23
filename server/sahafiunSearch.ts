@@ -106,7 +106,7 @@ async function resolveRedirectUrl(url: string): Promise<string> {
     const resp = await fetch(parsed.toString(), {
       method: 'GET',
       redirect: 'follow',
-      signal: AbortSignal.timeout(4500),
+      signal: AbortSignal.timeout(2000),
       headers: {
         'User-Agent': 'Mozilla/5.0 (compatible; FolioDesk/1.0)',
       },
@@ -136,7 +136,7 @@ async function fetchWordPressPosts(searchQuery?: string): Promise<SahafiunCandid
     }
 
     const res = await fetch(url.toString(), {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(3000),
       headers: {
         Accept: 'application/json',
         'User-Agent': 'FolioDesk/1.0',
@@ -183,7 +183,7 @@ async function fetchWordPressPosts(searchQuery?: string): Promise<SahafiunCandid
 async function fetchSahafiunRssFeed(): Promise<SahafiunCandidate[]> {
   try {
     const res = await fetch('https://sahafiun.com/feed/', {
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(3000),
       headers: {
         Accept: 'application/rss+xml, application/xml, text/xml',
         'User-Agent': 'FolioDesk/1.0',
@@ -220,6 +220,21 @@ async function fetchSahafiunRssFeed(): Promise<SahafiunCandidate[]> {
   }
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, fallbackValue: T): Promise<T> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(fallbackValue), ms);
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch(() => {
+        clearTimeout(timer);
+        resolve(fallbackValue);
+      });
+  });
+}
+
 async function searchViaGeminiGrounding(
   ai: GoogleGenAI,
   modelId: string,
@@ -232,12 +247,17 @@ async function searchViaGeminiGrounding(
       'List the most relevant sahafiun.com articles you find with their titles and brief summaries.',
     ].join('\n');
 
-    const interaction = await ai.interactions.create({
-      model: modelId,
-      input: prompt,
-      tools: [{ type: 'google_search' }],
-      store: false,
-    });
+    const interaction = await withTimeout(
+      ai.interactions.create({
+        model: modelId,
+        input: prompt,
+        tools: [{ type: 'google_search' }],
+        store: false,
+      }),
+      6000,
+      null
+    );
+    if (!interaction) return [];
 
     const rawCited: Array<{ url: string; title?: string }> = [];
     for (const step of interaction.steps ?? []) {
@@ -255,7 +275,7 @@ async function searchViaGeminiGrounding(
     }
 
     const resolved = await Promise.all(
-      rawCited.slice(0, 12).map(async (item): Promise<SahafiunCandidate | null> => {
+      rawCited.slice(0, 6).map(async (item): Promise<SahafiunCandidate | null> => {
         const finalUrl = await resolveRedirectUrl(item.url);
         const normalized = normalizeSahafiunUrl(finalUrl);
         if (!normalized) return null;
@@ -291,29 +311,35 @@ async function extractSearchQueriesFromBinarySource(
         .join('\n'),
     };
 
-    const interaction = await ai.interactions.create({
-      model: modelId,
-      input: [...sourceBlocks.slice(0, -1), promptBlock],
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            queries: {
-              type: 'array',
-              items: { type: 'string' },
+    const interaction = await withTimeout(
+      ai.interactions.create({
+        model: modelId,
+        input: [...sourceBlocks.slice(0, -1), promptBlock],
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              queries: {
+                type: 'array',
+                items: { type: 'string' },
+              },
             },
+            required: ['queries'],
           },
-          required: ['queries'],
         },
-      },
-    });
+      }),
+      6000,
+      null
+    );
 
-    const parsed = JSON.parse(interaction.output_text?.trim() || '{}') as { queries?: string[] };
-    if (Array.isArray(parsed.queries) && parsed.queries.length > 0) {
-      return parsed.queries.map((q) => q.trim()).filter(Boolean).slice(0, 6);
+    if (interaction) {
+      const parsed = JSON.parse(interaction.output_text?.trim() || '{}') as { queries?: string[] };
+      if (Array.isArray(parsed.queries) && parsed.queries.length > 0) {
+        return parsed.queries.map((q) => q.trim()).filter(Boolean).slice(0, 6);
+      }
     }
   } catch {
     // Fallback below
@@ -348,15 +374,25 @@ export async function searchSahafiunArticles(
   modelId: string,
   sourceBlocks: ContentBlock[],
   headlineOrTopic: string,
-  options?: { checkLiveSite?: boolean }
+  options?: {
+    checkLiveSite?: boolean;
+    contextHintText?: string;
+    fileNames?: string[];
+  }
 ): Promise<SahafiunSearchOutcome> {
   const indexStats = getSahafiunIndexStats();
 
-  // 1. Extract keywords locally first (zero Gemini tokens) whenever text or headline exists
+  // 1. Extract keywords locally first (zero Gemini tokens) from text blocks, extraction digest, filenames, or headline
   const readableTexts = collectReadableTextFromBlocks(sourceBlocks);
+  if (options?.contextHintText?.trim()) {
+    readableTexts.push(options.contextHintText.trim());
+  }
+  if (Array.isArray(options?.fileNames) && options.fileNames.length > 0) {
+    readableTexts.push(options.fileNames.join(' '));
+  }
   let searchTerms = extractLocalSearchTerms(readableTexts, headlineOrTopic);
 
-  // Only invoke Gemini for keyword extraction if uploaded docs are purely PDF/image binaries with no text or headline
+  // Only invoke Gemini for keyword extraction if uploaded docs are purely binary with no usable context, digest, or filename tokens
   if (searchTerms.length < 2) {
     const aiQueries = await extractSearchQueriesFromBinarySource(
       ai,
@@ -377,23 +413,37 @@ export async function searchSahafiunArticles(
     source: 'local-index',
   }));
 
-  // 3. Decide whether to query live sahafiun.com (fallback when < 3 strong local matches or explicitly requested)
+  // 3. Query live sahafiun.com only when needed (< 3 strong local matches or explicitly requested) with a strict total deadline
   const shouldSearchLiveSite =
     Boolean(options?.checkLiveSite) || localResult.strongMatchCount < 3;
 
   let liveCandidates: SahafiunCandidate[] = [];
   if (shouldSearchLiveSite) {
     const liveQueries = searchTerms.slice(0, 4);
-    const [wpSearchResults, wpRecentResults, rssResults, groundedResults] = await Promise.all([
-      Promise.all(liveQueries.slice(0, 3).map((q) => fetchWordPressPosts(q))).then((arr) =>
-        arr.flat()
-      ),
-      fetchWordPressPosts(),
-      fetchSahafiunRssFeed(),
-      searchViaGeminiGrounding(ai, modelId, liveQueries),
-    ]);
+    liveCandidates = await withTimeout(
+      (async () => {
+        const [wpSearchResults, wpRecentResults, rssResults] = await Promise.all([
+          Promise.all(liveQueries.slice(0, 2).map((q) => fetchWordPressPosts(q))).then((arr) =>
+            arr.flat()
+          ),
+          fetchWordPressPosts(),
+          fetchSahafiunRssFeed(),
+        ]);
 
-    liveCandidates = [...wpSearchResults, ...groundedResults, ...rssResults, ...wpRecentResults];
+        const combinedFast = [...wpSearchResults, ...rssResults, ...wpRecentResults];
+        const needGrounding =
+          Boolean(options?.checkLiveSite) ||
+          (localCandidates.length === 0 && combinedFast.length === 0);
+
+        const groundedResults = needGrounding
+          ? await searchViaGeminiGrounding(ai, modelId, liveQueries)
+          : [];
+
+        return [...wpSearchResults, ...groundedResults, ...rssResults, ...wpRecentResults];
+      })(),
+      8000,
+      []
+    );
   }
 
   // 4. Deduplicate by normalized URL, keeping local-index matches prioritized at the top

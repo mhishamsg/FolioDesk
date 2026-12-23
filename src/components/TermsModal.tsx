@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import DOMPurify from 'dompurify';
 import { Check, ExternalLink, Loader2, ScrollText, X } from 'lucide-react';
 import { TERMS_URL } from '../services/firestoreOutputs.ts';
+import { safeReadJsonResponse } from '../utils/safeFetchJson.ts';
 
 interface TermsModalProps {
   isOpen: boolean;
@@ -41,7 +42,9 @@ export function TermsModal({
     if (termsData) return;
     setIsLoading(true);
     fetch('/api/legal/terms')
-      .then((res) => res.json())
+      .then((res) =>
+        safeReadJsonResponse<TermsApiResponse>(res, 'Unable to load Terms & Conditions.')
+      )
       .then((data: TermsApiResponse) => {
         setTermsData(data);
       })

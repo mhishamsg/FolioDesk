@@ -20,6 +20,7 @@ import {
   updateWordPressAutoPush,
 } from '../services/firestoreOutputs.ts';
 import type { WordPressIntegrationRecord } from '../types.ts';
+import { safeReadJsonResponse } from '../utils/safeFetchJson.ts';
 
 interface WordPressModalProps {
   isOpen: boolean;
@@ -127,7 +128,7 @@ export function WordPressModal({
         }),
       });
 
-      const data = (await res.json()) as {
+      const data = await safeReadJsonResponse<{
         error?: string;
         wpDisplayName?: string;
         envelope?: {
@@ -140,9 +141,9 @@ export function WordPressModal({
           keyVersion: string;
           usesPersistentSecret: boolean;
         };
-      };
+      }>(res, 'Failed to verify WordPress credentials.');
 
-      if (!res.ok || !data.envelope) {
+      if (!data.envelope) {
         throw new Error(data.error || 'Failed to verify WordPress credentials.');
       }
 

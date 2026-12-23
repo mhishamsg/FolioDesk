@@ -624,6 +624,7 @@ async function startServer() {
       const category = (req.body.category || 'food') as BlogCategoryId;
       const headlineOrTopic = String(req.body.headlineOrTopic || '').trim();
       const extraInstructions = String(req.body.extraInstructions || '').trim();
+      const extractionContext = String(req.body.extractionContext || '').trim().slice(0, 10000);
       const searchSahafiun = req.body.searchSahafiun !== 'false';
       const checkLiveSite = req.body.checkLiveSite === 'true';
       const ruleSet = getBlogRuleById(category);
@@ -653,7 +654,11 @@ async function startServer() {
           MODEL_ID,
           baseBlocks,
           headlineOrTopic,
-          { checkLiveSite }
+          {
+            checkLiveSite,
+            contextHintText: extractionContext,
+            fileNames: files.map((f) => f.originalname),
+          }
         );
         sahafiunCandidates = sahafiunOutcome.candidates;
       }
@@ -691,6 +696,9 @@ async function startServer() {
             : `Suggested Angle / Focus: ${headlineOrTopic}`
           : '',
         extraInstructions ? `Additional Editor Notes: ${extraInstructions}` : '',
+        extractionContext
+          ? `PRE-EXTRACTED DOCUMENT DIGEST (verified from earlier step — also cross-check original files for exact wording):\n${extractionContext}`
+          : '',
         'Follow every single rule in your system instruction strictly.',
         'Do not use any em dash (—) anywhere in the title, excerpt, body, social post, hashtags, or verification.',
         'Output clean semantic HTML inside blogBodyHtml without <html>, <head>, <body>, or markdown code fences.',
@@ -774,7 +782,15 @@ async function startServer() {
       });
 
       const rawJson = interaction.output_text?.trim() || '{}';
-      const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(rawJson) as Record<string, unknown>;
+      } catch {
+        res.status(502).json({
+          error: 'The AI returned an incomplete blog response. Please try generating the blog post again.',
+        });
+        return;
+      }
 
       const cleanedBodyHtml = cleanWordPressHtml(String(parsed.blogBodyHtml || ''));
 

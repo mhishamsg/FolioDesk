@@ -54,8 +54,50 @@ import { HistoryView } from './components/HistoryView.tsx';
 import { TermsModal } from './components/TermsModal.tsx';
 import { WordPressModal } from './components/WordPressModal.tsx';
 import { createSampleFilesForCategory } from './components/SampleLoader.ts';
+import { safeReadJsonResponse } from './utils/safeFetchJson.ts';
 
 const TERMS_ACCEPTED_STORAGE_KEY = 'foliodesk_terms_accepted_v1';
+
+function serializeExtractionContext(extraction: ExtractionResult | null | undefined): string {
+  if (!extraction) return '';
+  const parts: string[] = [];
+
+  for (const doc of extraction.documents || []) {
+    parts.push(`Document: ${doc.fileName} (${doc.fileType})`);
+    if (doc.summary) parts.push(`Summary: ${doc.summary}`);
+    if (Array.isArray(doc.keyPoints) && doc.keyPoints.length > 0) {
+      parts.push(`Key Points:\n- ${doc.keyPoints.slice(0, 12).join('\n- ')}`);
+    }
+    if (Array.isArray(doc.detectedQuotes) && doc.detectedQuotes.length > 0) {
+      parts.push(
+        `Quotes:\n${doc.detectedQuotes
+          .slice(0, 8)
+          .map((q) => `- "${q.quote}" (${q.speaker}${q.role ? `, ${q.role}` : ''})`)
+          .join('\n')}`
+      );
+    }
+  }
+
+  if (Array.isArray(extraction.mergedRecords) && extraction.mergedRecords.length > 0) {
+    parts.push(
+      `Merged Facts:\n${extraction.mergedRecords
+        .slice(0, 15)
+        .map((r) => `- ${r.field}: ${r.consolidatedValue}`)
+        .join('\n')}`
+    );
+  }
+
+  if (Array.isArray(extraction.items) && extraction.items.length > 0) {
+    parts.push(
+      `Extracted Items:\n${extraction.items
+        .slice(0, 20)
+        .map((i) => `- [${i.category}] ${i.label}: ${i.value}`)
+        .join('\n')}`
+    );
+  }
+
+  return parts.join('\n\n').slice(0, 9000);
+}
 
 type ActiveTab = 'overview' | 'extract' | 'report' | 'pdf' | 'blog' | 'history';
 
@@ -249,7 +291,7 @@ export default function App() {
   useEffect(() => {
     if (!user) return;
     fetch('/api/blog-rules')
-      .then((res) => res.json())
+      .then((res) => safeReadJsonResponse<{ rules?: BlogRuleSet[] }>(res, 'Unable to load blog rules.'))
       .then((data) => {
         if (Array.isArray(data.rules)) {
           setBlogRules(data.rules);
@@ -260,7 +302,9 @@ export default function App() {
       });
 
     fetch('/api/sahafiun/status')
-      .then((res) => res.json())
+      .then((res) =>
+        safeReadJsonResponse<{ articleCount?: number }>(res, 'Unable to load Sahafiun index status.')
+      )
       .then((data) => {
         if (typeof data.articleCount === 'number') {
           setSahafiunIndexCount(data.articleCount);
@@ -407,19 +451,18 @@ export default function App() {
         headers: authHeaders,
         body: formData,
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to inspect uploaded files.');
-      }
+      const data = await safeReadJsonResponse<{
+        files: Array<{
+          name: string;
+          mimeType: string;
+          ext: string;
+          size: number;
+          pageCount?: number;
+          previewText?: string;
+        }>;
+      }>(res, 'Failed to inspect uploaded files.');
 
-      const inspectedList = data.files as Array<{
-        name: string;
-        mimeType: string;
-        ext: string;
-        size: number;
-        pageCount?: number;
-        previewText?: string;
-      }>;
+      const inspectedList = data.files || [];
 
       const added: UploadedFileMeta[] = incoming.map((file, idx) => {
         const meta = inspectedList[idx];
@@ -482,11 +525,13 @@ export default function App() {
       headers: authHeaders,
       body: formData,
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Data extraction failed.');
+    const data = await safeReadJsonResponse<{ extractionResult: ExtractionResult }>(
+      res,
+      'Data extraction failed.'
+    );
     setExtractionResult(data.extractionResult);
     setCompletedTasks((prev) => ({ ...prev, extract: true }));
-    return data.extractionResult as ExtractionResult;
+    return data.extractionResult;
   };
 
   const runReportGeneration = async (sourceExtraction: ExtractionResult): Promise<GeneratedReport> => {
@@ -501,11 +546,13 @@ export default function App() {
         customInstructions: extractionFocus,
       }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Report generation failed.');
+    const data = await safeReadJsonResponse<{ report: GeneratedReport }>(
+      res,
+      'Report generation failed.'
+    );
     setReport(data.report);
     setCompletedTasks((prev) => ({ ...prev, report: true }));
-    return data.report as GeneratedReport;
+    return data.report;
   };
 
   const runMergedDataPdfExport = async (
@@ -525,8 +572,7 @@ export default function App() {
       }),
     });
     if (!res.ok) {
-      const errData = await res.json().catch(() => ({}));
-      throw new Error(errData.error || 'Failed to export merged data PDF.');
+      await safeReadJsonResponse(res, 'Failed to export merged data PDF.');
     }
     const blob = await res.blob();
     if (mergedDataPdfUrl) URL.revokeObjectURL(mergedDataPdfUrl);
@@ -553,8 +599,7 @@ export default function App() {
       body: formData,
     });
     if (!res.ok) {
-      const errData = await res.json().catch(() => ({}));
-      throw new Error(errData.error || 'Failed to merge PDFs and documents.');
+      await safeReadJsonResponse(res, 'Failed to merge PDFs and documents.');
     }
     const totalPagesHeader = res.headers.get('X-Total-Pages');
     const breakdownHeader = res.headers.get('X-File-Breakdown');
@@ -603,8 +648,11 @@ export default function App() {
           blog: targetBlog,
         }),
       });
-      const data = (await res.json()) as { wordpressSync?: WordPressSyncMeta; error?: string };
-      if (!res.ok || !data.wordpressSync) {
+      const data = await safeReadJsonResponse<{ wordpressSync?: WordPressSyncMeta; error?: string }>(
+        res,
+        'Failed to push draft to WordPress.'
+      );
+      if (!data.wordpressSync) {
         throw new Error(data.error || 'Failed to push draft to WordPress.');
       }
       return data.wordpressSync;
@@ -613,7 +661,10 @@ export default function App() {
     }
   };
 
-  const runBlogGeneration = async (currentFiles: UploadedFileMeta[]): Promise<GeneratedBlog> => {
+  const runBlogGeneration = async (
+    currentFiles: UploadedFileMeta[],
+    sourceExtraction?: ExtractionResult | null
+  ): Promise<GeneratedBlog> => {
     setRunningTask('blog');
     setWpSync(null);
     const authHeaders = await getAuthHeaders();
@@ -624,17 +675,20 @@ export default function App() {
     formData.append('extraInstructions', blogNotes);
     formData.append('searchSahafiun', String(searchSahafiun));
     formData.append('checkLiveSite', String(checkLiveSite));
+    const extractionContext = serializeExtractionContext(sourceExtraction);
+    if (extractionContext) {
+      formData.append('extractionContext', extractionContext);
+    }
 
     const res = await fetch('/api/tasks/blog', {
       method: 'POST',
       headers: authHeaders,
       body: formData,
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Blog generation failed.');
+    const data = await safeReadJsonResponse<{ blog: GeneratedBlog }>(res, 'Blog generation failed.');
     setBlog(data.blog);
     setCompletedTasks((prev) => ({ ...prev, blog: true }));
-    return data.blog as GeneratedBlog;
+    return data.blog;
   };
 
   const handleRunSelectedTasks = async () => {
@@ -686,7 +740,7 @@ export default function App() {
 
       let latestWpSync: WordPressSyncMeta | undefined;
       if (tasks.blog) {
-        currentBlog = await runBlogGeneration(files);
+        currentBlog = await runBlogGeneration(files, currentExtraction);
         if (currentBlog && wpIntegration && wpIntegration.autoPushDraft) {
           try {
             latestWpSync = await pushDraftToWordPress(wpIntegration, currentBlog);
